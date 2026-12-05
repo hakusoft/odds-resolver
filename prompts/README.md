@@ -7,8 +7,8 @@
 
 | ファイル | 実行 | 役割 | ルーチン ID |
 |---|---|---|---|
-| [`improve-loop.md`](improve-loop.md) | 毎日 15:00 JST | #147 の異常を修復 → `auto` の Issue を 1 本実装 → PR | （作成後に記入） |
-| [`review-loop.md`](review-loop.md) | 毎日 22:00 JST | `loop` の PR をレビュー → 問題なければマージ | （作成後に記入） |
+| [`improve-loop.md`](improve-loop.md) | 毎日 15:00 JST | #147 の異常を修復 → `auto` の Issue を 1 本実装 → PR | `trig_01KxFsk8t9mZymJ6ibvQHYEv` |
+| [`review-loop.md`](review-loop.md) | 毎日 22:00 JST | `loop` の PR をレビュー → 問題なければマージ | `trig_016wM9JpNm1LkVJWzCYNCpuH` |
 
 ## 1 日の流れ（JST）
 
