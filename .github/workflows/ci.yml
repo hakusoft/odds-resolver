@@ -1,0 +1,30 @@
+# 全 PR で走るテスト（#178）。
+#
+# deploy-ingest の test ジョブは ingest/ の変更にしか反応しない。frontend/ や
+# docs/ だけの PR は CI が 1 本も走らず「緑」の意味が無かった。日次ループが
+# 無人でマージするので、どの PR にも必ずガード（test_guards.py）を通す。
+
+name: ci
+
+on:
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      AWS_DEFAULT_REGION: ap-northeast-1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - run: pip install -r ingest/requirements.txt pytest
+
+      - run: python -m pytest ingest/tests -q
