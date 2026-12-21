@@ -122,9 +122,12 @@ def _get_json(sess, bucket, key):
     return json.loads(body)
 
 
-def calibration(sess, bucket):
-    """較正の要約と不変条件。**崩れていたら集計のバグ。**"""
-    c = _get_json(sess, bucket, "calibration.json")
+def calibration(sess, bucket, doc=None):
+    """較正の要約と不変条件。**崩れていたら集計のバグ。**
+
+    `doc` を渡せばそれを使う（`days()` と 1 回の読み出しを共有するため）。
+    """
+    c = doc if doc is not None else _get_json(sess, bucket, "calibration.json")
     tot = lambda k: sum(x["n"] for x in k)  # noqa: E731
     s = tot(c["by_surge"]["surged"])
     inv = {
@@ -147,9 +150,27 @@ def calibration(sess, bucket):
     }
 
 
-def days(sess, bucket, limit=3):
+def calib_races(by_date, date):
+    """その日が較正に入ったレース数（平地 + ばんえい）。#181
+
+    **件数だけ。率は出さない。** 着順の回収漏れ・焼成漏れを翌朝に直接
+    見るための項目（#180 では 12-17 の 35R が較正に入らなかったことに、
+    間接の手がかりでしか気づけなかった）。
+
+    `days.json` の日付は `YYYY-MM-DD`、`by_date` のキーは `YYYYMMDD`。
+    by_date に無い日は None を返す（0 = 「入ったレースが無い」と混同しない）。
+    """
+    e = (by_date or {}).get(date.replace("-", ""))
+    if e is None:
+        return None
+    return int(e.get("races", 0)) + int(e.get("banei_races", 0))
+
+
+def days(sess, bucket, limit=3, calib=None):
     d = _get_json(sess, bucket, "days.json")["days"][:limit]
-    return [{"date": x["date"], "n_races": x["n_races"], "venues": x["venues"]}
+    by_date = (calib or {}).get("by_date") or {}
+    return [{"date": x["date"], "n_races": x["n_races"], "venues": x["venues"],
+             "calib_races": calib_races(by_date, x["date"])}
             for x in d]
 
 
@@ -307,13 +328,16 @@ def collect():
     prev = yesterday(today)
     now_jst = datetime.datetime.fromtimestamp(
         datetime.datetime.now(datetime.UTC).timestamp() + 9 * 3600, datetime.UTC)
+    # 較正は days（日ごとの較正入り件数）と calibration（要約）の両方で使う。
+    # S3 の読み出しは 1 回にまとめる
+    cal_doc = _get_json(sess, bucket, "calibration.json")
     return {
         "generated_at_jst": now_jst.strftime("%Y-%m-%d %H:%M"),
         "lambda": lambda_metrics(sess),
         "rules": event_rules(sess),
         "container": today_container(sess, today),
-        "days": days(sess, bucket),
-        "calibration": calibration(sess, bucket),
+        "days": days(sess, bucket, calib=cal_doc),
+        "calibration": calibration(sess, bucket, cal_doc),
         "forward": forward_progress(sess, bucket),
         "slots": slot_health(sess, bucket, prev),
         "exotic": exotic_progress(sess, bucket),
@@ -333,7 +357,11 @@ def render(o, prev=None):
     c = o["container"]
     L.append(f"- 当日の器: {c['n_races']}R {c['venues']}")
     for d in o["days"]:
-        L.append(f"- 焼成済み: {d['date']} {d['n_races']}R {d['venues']}")
+        line = f"- 焼成済み: {d['date']} {d['n_races']}R {d['venues']}"
+        if "calib_races" in d:  # #181 より前の --prev JSON には無い
+            c = d["calib_races"]
+            line += f" / 較正入り {'未集計' if c is None else f'{c}R'}"
+        L.append(line)
     cal = o["calibration"]
     ok = all(cal["invariants"].values())
     L += ["", f"- 較正: {cal['n_days']} 日 {cal['n_races']}R 延べ {cal['n_horses']}",

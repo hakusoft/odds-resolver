@@ -309,3 +309,109 @@ def test_judged_kind_is_not_ready():
     md = render(o)
     assert "判定できる" not in md
     assert "判定済み" in md
+
+
+# --- 焼成済みの日ごとの較正入りレース数（#181） ---
+
+def test_calib_races_matches_date_formats():
+    """days.json は YYYY-MM-DD、by_date は YYYYMMDD。突き合わせて数える。"""
+    from ingest.tools.morning_probe import calib_races
+    by_date = {"20261220": {"races": 34, "banei_races": 12, "sets": {}}}
+    assert calib_races(by_date, "2026-12-20") == 46
+    assert calib_races(by_date, "20261220") == 46
+
+
+def test_calib_races_missing_is_none_not_zero():
+    """by_date に無い日は None。「入ったレースが 0」と混同しない。"""
+    from ingest.tools.morning_probe import calib_races
+    assert calib_races({}, "2026-12-17") is None
+    assert calib_races({"20261217": {"races": 0}}, "2026-12-17") == 0
+
+
+def test_days_reads_calibration_passed_in():
+    """days() は渡された較正を使う。calibration.json を読み直さない。"""
+    import ingest.tools.morning_probe as mp
+    reads = []
+
+    def _get(sess, bucket, key):
+        reads.append(key)
+        return {"days": [
+            {"date": "2026-12-20", "n_races": 46, "venues": ["佐賀"]},
+            {"date": "2026-12-17", "n_races": 35, "venues": ["川崎"]},
+        ]}
+
+    cal = {"by_date": {"20261220": {"races": 34, "banei_races": 12},
+                       "20261217": {"races": 0, "banei_races": 0}}}
+    orig = mp._get_json
+    try:
+        mp._get_json = _get
+        out = mp.days(object(), "b", calib=cal)
+    finally:
+        mp._get_json = orig
+    assert reads == ["days.json"]
+    assert [d["calib_races"] for d in out] == [46, 0]
+
+
+def test_render_shows_calib_races_per_day():
+    o = _obs(days=[
+        {"date": "2026-12-20", "n_races": 46, "venues": ["佐賀"], "calib_races": 43},
+        {"date": "2026-12-17", "n_races": 35, "venues": ["川崎"], "calib_races": 0},
+        {"date": "2026-12-16", "n_races": 47, "venues": ["水沢"], "calib_races": None},
+    ])
+    md = render(o)
+    assert "- 焼成済み: 2026-12-20 46R ['佐賀'] / 較正入り 43R" in md
+    assert "- 焼成済み: 2026-12-17 35R ['川崎'] / 較正入り 0R" in md
+    assert "- 焼成済み: 2026-12-16 47R ['水沢'] / 較正入り 未集計" in md
+
+
+def test_render_calib_races_is_count_not_rate():
+    """**件数だけ。率は出さない。** 焼成済みの行に % を出さない。"""
+    o = _obs(days=[{"date": "2026-12-20", "n_races": 46, "venues": ["佐賀"],
+                    "calib_races": 43}])
+    line = [x for x in render(o).split("\n") if x.startswith("- 焼成済み")][0]
+    assert "%" not in line and "率" not in line
+
+
+def test_render_tolerates_days_without_calib_races():
+    """#181 より前の観測（--prev など）には calib_races が無い。壊れない。"""
+    md = render(_obs())
+    assert "- 焼成済み: 2026-09-08 58R ['川崎']" in md
+    assert "較正入り" not in md
+
+
+def test_collect_reads_calibration_once():
+    """calibration.json は 1 回だけ読む（days と calibration で共有）。"""
+    import ingest.tools.morning_probe as mp
+    reads = []
+    cal = {"by_date": {"20261220": {"races": 46}}, "n_days": 1, "n_races": 46,
+           "bin_edges": [0.0, 1.0001],
+           "total": [{"n": 1}],
+           "by_surge": {"surged": [{"n": 0, "win_rate": None, "payback": None}],
+                        "calm": [{"n": 1, "win_rate": 1.0, "payback": 1.0}]},
+           "by_persistence": {"persist": [{"n": 0}], "revert": [{"n": 0}]},
+           "by_timing": {"late": [{"n": 0}], "early": [{"n": 0}]}}
+
+    def _get(sess, bucket, key):
+        reads.append(key)
+        if key == "calibration.json":
+            return cal
+        return {"days": [{"date": "2026-12-20", "n_races": 46, "venues": []}]}
+
+    stubs = {
+        "_sess": lambda: object(), "data_bucket": lambda s: "b",
+        "lambda_metrics": lambda s: {}, "event_rules": lambda s: {},
+        "today_container": lambda s, d: {}, "forward_progress": lambda s, b: {},
+        "slot_health": lambda s, b, d: {}, "exotic_progress": lambda s, b: {},
+        "_get_json": _get,
+    }
+    orig = {k: getattr(mp, k) for k in stubs}
+    try:
+        for k, v in stubs.items():
+            setattr(mp, k, v)
+        o = mp.collect()
+    finally:
+        for k, v in orig.items():
+            setattr(mp, k, v)
+    assert reads.count("calibration.json") == 1
+    assert o["days"][0]["calib_races"] == 46
+    assert o["calibration"]["n_races"] == 46
