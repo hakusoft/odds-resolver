@@ -34,8 +34,16 @@ NAME = "odds-resolver"
 
 # 監視に使うスロット。**T-10 は使わない** — 単位時間あたりのレース密度で
 # 33〜71% を正常に上下するため、閾値を置いても異常と区別できない（#145）。
-# T-45 と T-15 は密度によらず 100% を保つので、崩れたら本物の異常。
+# T-45 と T-15 はふだん 100% だが、**T-15 は 1 日 56R 以上の高密度日に
+# 76〜93% まで下がった実測がある**（#183）。崩れたら下の内訳で密度の
+# せいかを見分ける。
 WATCH_SLOTS = ["T-45", "T-15"]
+
+# T-15 の取り逃しの内訳（#184）。発走の前後この分数に発走する他レースを
+# 「混み具合」として数える。T-15 の許容窓（fetch._SLOTS の 5 分）と同じ幅。
+MISS_SLOT = "T-15"
+CROWD_WINDOW_MIN = 5
+MISS_LIST_MAX = 12
 
 # 組合せの歪み（#56 / #165）の前向きログを追う券種。
 #
@@ -302,6 +310,7 @@ def slot_health(sess, bucket, date):
         return {"date": date, "n_races": 0}
     have = collections.Counter()
     exotic = 0
+    races = []
     for k in keys:
         d = _get_json(sess, bucket, k)
         slots = {s.get("slot") for s in (d.get("snapshots") or [])}
@@ -310,9 +319,71 @@ def slot_health(sess, bucket, date):
                 have[w] += 1
         if d.get("exotic"):
             exotic += 1
+        races.append({"race_id": d.get("race_id") or k.rsplit("/", 1)[-1][:-5],
+                      "post_time": d.get("post_time"),
+                      "got": MISS_SLOT in slots})
     n = len(keys)
-    return {"date": date, "n_races": n, "exotic": exotic,
-            "rates": {w: round(have[w] / n, 3) for w in WATCH_SLOTS}}
+    out = {"date": date, "n_races": n, "exotic": exotic,
+           "rates": {w: round(have[w] / n, 3) for w in WATCH_SLOTS}}
+    miss = miss_crowding(races)
+    if miss:
+        out["miss"] = miss
+    return out
+
+
+def _minutes(hhmm):
+    try:
+        h, m = (int(x) for x in str(hhmm).split(":"))
+    except (TypeError, ValueError):
+        return None
+    return h * 60 + m
+
+
+def _median(xs):
+    if not xs:
+        return None
+    xs = sorted(xs)
+    mid = len(xs) // 2
+    return xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2
+
+
+def miss_crowding(races, window=CROWD_WINDOW_MIN):
+    """T-15 を取り逃したレースと、その時間帯の混み具合（#184）。
+
+    races: [{"race_id", "post_time": "HH:MM", "got": bool}]（同じ日のもの）。
+    各レースについて「発走の前後 window 分に発走する**他の**レース数」を数え、
+    取り逃した側と取れた側の中央値を並べる。取り逃しが無ければ None。
+
+    **件数と時刻だけを返す。** 率は出さない。判断もしない（密度のせいかは
+    読む側が中央値を見比べて決める）。post_time が読めないレースは混み具合の
+    計算から外し、件数だけ数える。
+    """
+    missed = [r for r in races if not r.get("got")]
+    if not missed:
+        return None
+    mins = [_minutes(r.get("post_time")) for r in races]
+
+    def crowd(i):
+        t = mins[i]
+        if t is None:
+            return None
+        return sum(1 for j, u in enumerate(mins)
+                   if j != i and u is not None and abs(u - t) <= window)
+
+    c_miss, c_got = [], []
+    for i, r in enumerate(races):
+        c = crowd(i)
+        if c is None:
+            continue
+        (c_got if r.get("got") else c_miss).append(c)
+    listed = sorted(missed, key=lambda r: (_minutes(r.get("post_time")) is None,
+                                           _minutes(r.get("post_time")) or 0,
+                                           r.get("race_id") or ""))
+    return {"slot": MISS_SLOT, "window_min": window, "n": len(missed),
+            "crowd_median_missed": _median(c_miss),
+            "crowd_median_got": _median(c_got),
+            "races": [{"race_id": r.get("race_id"), "post_time": r.get("post_time")}
+                      for r in listed[:MISS_LIST_MAX]]}
 
 
 def yesterday(date_str):
@@ -371,6 +442,16 @@ def render(o, prev=None):
     if s.get("n_races"):
         r = " / ".join(f"{k} {v:.0%}" for k, v in s["rates"].items())
         L.append(f"- 取得（{s['date']} {s['n_races']}R）: {r} / 組合せ {s['exotic']}")
+        m = s.get("miss")  # #184 より前の --prev JSON には無い
+        if m:
+            f = lambda v: "-" if v is None else f"{v:g}"  # noqa: E731
+            ids = ", ".join(f"{x['race_id']} {x['post_time'] or '?'}"
+                            for x in m["races"])
+            more = m["n"] - len(m["races"])
+            L.append(f"  - {m['slot']} 欠測 {m['n']}R（前後 {m['window_min']} 分の"
+                     f"他レース 中央値 {f(m['crowd_median_missed'])} / 取れたレース"
+                     f" 中央値 {f(m['crowd_median_got'])}）: {ids}"
+                     + (f" ほか {more}R" if more > 0 else ""))
     L += ["", "### 較正の帯（急変あり）", "",
           # 区切り行の列数をヘッダーに合わせる。前回 " | 前回 n |" と
           # 先頭に空白を入れて空セルを作り、表が崩れていた。

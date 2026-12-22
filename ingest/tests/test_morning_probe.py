@@ -415,3 +415,128 @@ def test_collect_reads_calibration_once():
     assert reads.count("calibration.json") == 1
     assert o["days"][0]["calib_races"] == 46
     assert o["calibration"]["n_races"] == 46
+
+
+# --- T-15 の取り逃しと混み具合（#184） ---------------------------------
+
+def _r(rid, t, got):
+    return {"race_id": rid, "post_time": t, "got": got}
+
+
+def test_miss_crowding_none_when_nothing_missed():
+    from ingest.tools.morning_probe import miss_crowding
+    assert miss_crowding([_r("a", "12:00", True), _r("b", "12:03", True)]) is None
+
+
+def test_miss_crowding_counts_others_within_window_inclusive():
+    """前後 5 分は**両端を含む**。自分自身は数えない。"""
+    from ingest.tools.morning_probe import miss_crowding
+    races = [
+        _r("x", "15:00", False),   # 14:55 / 15:05 は入る・15:06 は入らない
+        _r("p", "14:55", True),
+        _r("q", "15:05", True),
+        _r("s", "15:06", True),
+        _r("far", "11:00", True),  # 周りに誰もいない
+    ]
+    m = miss_crowding(races)
+    assert m["n"] == 1
+    assert m["window_min"] == 5
+    assert m["crowd_median_missed"] == 2
+    # 取れた側: p=1(x) q=2(x,s) s=1(q) far=0 → 中央値 1
+    assert m["crowd_median_got"] == 1
+    assert m["races"] == [{"race_id": "x", "post_time": "15:00"}]
+
+
+def test_miss_crowding_tolerates_missing_post_time():
+    """post_time が読めないレースは混み具合から外すが、件数には入れる。"""
+    from ingest.tools.morning_probe import miss_crowding
+    m = miss_crowding([_r("a", None, False), _r("b", "bad", False),
+                       _r("c", "12:00", True)])
+    assert m["n"] == 2
+    assert m["crowd_median_missed"] is None
+    assert m["crowd_median_got"] == 0
+    assert {x["race_id"] for x in m["races"]} == {"a", "b"}
+
+
+def test_miss_crowding_lists_by_post_time_and_caps():
+    import ingest.tools.morning_probe as mp
+    races = [_r(f"r{i:02d}", f"{10 + i}:00", False) for i in range(14)]
+    m = mp.miss_crowding(list(reversed(races)))
+    assert m["n"] == 14
+    assert len(m["races"]) == mp.MISS_LIST_MAX
+    assert m["races"][0]["race_id"] == "r00"
+
+
+def test_slot_health_adds_miss_without_extra_reads():
+    """既に読んでいる races/*.json だけで数える（S3 の読み出しを増やさない）。"""
+    import ingest.tools.morning_probe as mp
+    docs = {
+        "races/20261221/a.json": {"race_id": "a", "post_time": "15:00",
+                                  "snapshots": [{"slot": "T-45"}]},
+        "races/20261221/b.json": {"race_id": "b", "post_time": "15:03",
+                                  "snapshots": [{"slot": "T-45"}, {"slot": "T-15"}],
+                                  "exotic": {"wide": {}}},
+    }
+    reads = []
+
+    def _get(sess, bucket, key):
+        reads.append(key)
+        return docs[key]
+
+    orig_keys, orig_get = mp._list_keys, mp._get_json
+    try:
+        mp._list_keys = lambda s, b, p: list(docs)
+        mp._get_json = _get
+        out = mp.slot_health(object(), "b", "20261221")
+    finally:
+        mp._list_keys, mp._get_json = orig_keys, orig_get
+    assert len(reads) == 2
+    assert out["rates"] == {"T-45": 1.0, "T-15": 0.5}
+    assert out["miss"]["n"] == 1
+    assert out["miss"]["races"] == [{"race_id": "a", "post_time": "15:00"}]
+    assert out["miss"]["crowd_median_missed"] == 1
+
+
+def test_slot_health_no_miss_key_when_all_got():
+    import ingest.tools.morning_probe as mp
+    docs = {"races/d/a.json": {"race_id": "a", "post_time": "15:00",
+                               "snapshots": [{"slot": "T-15"}]}}
+    orig_keys, orig_get = mp._list_keys, mp._get_json
+    try:
+        mp._list_keys = lambda s, b, p: list(docs)
+        mp._get_json = lambda s, b, k: docs[k]
+        out = mp.slot_health(object(), "b", "d")
+    finally:
+        mp._list_keys, mp._get_json = orig_keys, orig_get
+    assert "miss" not in out
+
+
+def _obs_miss():
+    return _obs(slots={"date": "20261221", "n_races": 60, "exotic": 60,
+                       "rates": {"T-45": 1.0, "T-15": 0.85},
+                       "miss": {"slot": "T-15", "window_min": 5, "n": 9,
+                                "crowd_median_missed": 3,
+                                "crowd_median_got": 1.5,
+                                "races": [{"race_id": "20261221-xx-05",
+                                           "post_time": "15:00"}]}})
+
+
+def test_render_shows_miss_line_with_counts():
+    md = render(_obs_miss())
+    line = next(x for x in md.splitlines() if "T-15 欠測" in x)
+    assert "9R" in line
+    assert "中央値 3" in line and "中央値 1.5" in line
+    assert "20261221-xx-05 15:00" in line
+    assert "ほか 8R" in line
+
+
+def test_render_miss_line_is_not_a_rate_or_verdict():
+    line = next(x for x in render(_obs_miss()).splitlines() if "T-15 欠測" in x)
+    assert "%" not in line
+    for word in ("回収", "的中", "異常", "原因", "密度のせい"):
+        assert word not in line
+
+
+def test_render_no_miss_line_without_miss():
+    """取り逃しが無い日・#184 より前の --prev JSON では行を出さない。"""
+    assert "欠測" not in render(_obs())
