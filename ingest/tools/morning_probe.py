@@ -45,6 +45,11 @@ MISS_SLOT = "T-15"
 CROWD_WINDOW_MIN = 5
 MISS_LIST_MAX = 12
 
+# 焼成したが較正に入らなかったレース（#186）。理由は archive._accumulate_calib
+# が False を返す条件と同じ順に見る。入るかどうか自体は archive の関数で決める
+# （ここで判定を書き写すと、archive を直したときに食い違う）。
+EXCLUDED_LIST_MAX = 12
+
 # 組合せの歪み（#56 / #165）の前向きログを追う券種。
 #
 # **基準（n と的中数）は judge_exotic_edge から読む。** ここに書き写すと
@@ -300,9 +305,11 @@ def exotic_progress(sess, bucket):
 
 
 def slot_health(sess, bucket, date):
-    """勝負どころのスロット取得率（T-45 / T-15）。
+    """勝負どころのスロット取得率（T-45 / T-15）と、較正に入らなかった
+    レース（#186）。
 
     **T-10 は見ない**（#145）。密度で正常に上下するので警報に使えない。
+    較正外のレースは同じ races/*.json から数える（S3 の読み出しを増やさない）。
     """
     keys = [k for k in _list_keys(sess, bucket, f"races/{date}")
             if k.endswith(".json")]
@@ -311,8 +318,13 @@ def slot_health(sess, bucket, date):
     have = collections.Counter()
     exotic = 0
     races = []
+    excluded = []
     for k in keys:
         d = _get_json(sess, bucket, k)
+        reason = calib_exclusion(d)
+        if reason is not None:
+            excluded.append({"race_id": d.get("race_id") or k.rsplit("/", 1)[-1][:-5],
+                             "post_time": d.get("post_time"), "reason": reason})
         slots = {s.get("slot") for s in (d.get("snapshots") or [])}
         for w in WATCH_SLOTS:
             if w in slots:
@@ -328,7 +340,40 @@ def slot_health(sess, bucket, date):
     miss = miss_crowding(races)
     if miss:
         out["miss"] = miss
+    if excluded:
+        excluded.sort(key=lambda r: (_minutes(r["post_time"]) is None,
+                                     _minutes(r["post_time"]) or 0,
+                                     r["race_id"] or ""))
+        out["calib_excluded"] = {"n": len(excluded),
+                                 "races": excluded[:EXCLUDED_LIST_MAX]}
     return out
+
+
+def calib_exclusion(race):
+    """較正に入らないレースなら理由、入るなら None（#186）。
+
+    **入るかどうかは archive._accumulate_calib で決める。** 理由の分類は
+    その関数が False を返す条件を同じ順に見るだけ。どれにも当たらないのに
+    入らなかったら "その他"（archive 側の条件が増えたら、ここで気づける）。
+
+    件数と理由だけで、率は出さない。
+    """
+    from .. import archive
+    try:
+        if archive._accumulate_calib(archive._empty_calib_set(), race):
+            return None
+    except Exception as e:  # 観測は落とさない。archive でも同じく落ちるはず
+        return f"集計で例外（{type(e).__name__}）"
+    if not race.get("result"):
+        return "着順なし"
+    if not race.get("snapshots"):
+        return "スナップショットなし"
+    if not any(r.get("pos") == 1 for r in race["result"]):
+        return "1 着なし"
+    odds = race["snapshots"][-1].get("odds") or []
+    if not any(odds):
+        return "オッズ全滅"
+    return "その他"
 
 
 def _minutes(hhmm):
@@ -451,6 +496,13 @@ def render(o, prev=None):
             L.append(f"  - {m['slot']} 欠測 {m['n']}R（前後 {m['window_min']} 分の"
                      f"他レース 中央値 {f(m['crowd_median_missed'])} / 取れたレース"
                      f" 中央値 {f(m['crowd_median_got'])}）: {ids}"
+                     + (f" ほか {more}R" if more > 0 else ""))
+        x = s.get("calib_excluded")  # #186 より前の --prev JSON には無い
+        if x:
+            ids = ", ".join(f"{r['race_id']} {r['post_time'] or '?'} {r['reason']}"
+                            for r in x["races"])
+            more = x["n"] - len(x["races"])
+            L.append(f"  - 較正外 {x['n']}R: {ids}"
                      + (f" ほか {more}R" if more > 0 else ""))
     L += ["", "### 較正の帯（急変あり）", "",
           # 区切り行の列数をヘッダーに合わせる。前回 " | 前回 n |" と

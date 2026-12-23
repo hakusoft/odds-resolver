@@ -540,3 +540,123 @@ def test_render_miss_line_is_not_a_rate_or_verdict():
 def test_render_no_miss_line_without_miss():
     """取り逃しが無い日・#184 より前の --prev JSON では行を出さない。"""
     assert "欠測" not in render(_obs())
+
+
+# ---- 較正に入らなかったレース（#186） ----
+
+def _calib_race(rid="20261222-xx-01", post="15:00", **over):
+    r = {"race_id": rid, "post_time": post,
+         "horses": [{"num": 1}, {"num": 2}, {"num": 3}],
+         "snapshots": [{"slot": "T-15", "odds": [1.5, 5.0, 5.0]}],
+         "result": [{"pos": 1, "num": 1}, {"pos": 2, "num": 2}]}
+    r.update(over)
+    return r
+
+
+def test_calib_exclusion_reasons():
+    import ingest.tools.morning_probe as mp
+    assert mp.calib_exclusion(_calib_race()) is None
+    assert mp.calib_exclusion(_calib_race(result=[])) == "着順なし"
+    assert mp.calib_exclusion(_calib_race(result=None)) == "着順なし"
+    assert mp.calib_exclusion(_calib_race(snapshots=[])) == "スナップショットなし"
+    assert mp.calib_exclusion(
+        _calib_race(result=[{"pos": 2, "num": 2}])) == "1 着なし"
+    assert mp.calib_exclusion(_calib_race(
+        snapshots=[{"slot": "F", "odds": [None, None, None]}])) == "オッズ全滅"
+
+
+def test_calib_exclusion_agrees_with_archive():
+    """入るかどうかは archive と同じ計算で決まる（docs/judging.md の 1）。"""
+    import ingest.archive as archive
+    import ingest.tools.morning_probe as mp
+    cases = [_calib_race(), _calib_race(result=[]), _calib_race(snapshots=[]),
+             _calib_race(result=[{"pos": 2, "num": 2}]),
+             _calib_race(snapshots=[{"slot": "F", "odds": [None, None, None]}]),
+             _calib_race(result=[{"pos": 1, "num": 9}])]  # 勝ち馬が horses に無い
+    for race in cases:
+        took = archive._accumulate_calib(archive._empty_calib_set(), race)
+        assert (mp.calib_exclusion(race) is None) == took
+
+
+def test_calib_exclusion_does_not_raise():
+    """観測は落とさない。壊れたレースは理由として出す。"""
+    import ingest.tools.morning_probe as mp
+    got = mp.calib_exclusion(_calib_race(snapshots=[{"slot": "F"}]))
+    assert got is not None
+
+
+def _run_slot_health(docs):
+    import ingest.tools.morning_probe as mp
+    reads = []
+
+    def _get(sess, bucket, key):
+        reads.append(key)
+        return docs[key]
+
+    orig_keys, orig_get = mp._list_keys, mp._get_json
+    try:
+        mp._list_keys = lambda s, b, p: list(docs)
+        mp._get_json = _get
+        out = mp.slot_health(object(), "b", "20261222")
+    finally:
+        mp._list_keys, mp._get_json = orig_keys, orig_get
+    return out, reads
+
+
+def test_slot_health_lists_calib_excluded_without_extra_reads():
+    docs = {
+        "races/20261222/a.json": _calib_race("a", "20:50", result=[]),
+        "races/20261222/b.json": _calib_race("b", "15:00"),
+        "races/20261222/c.json": _calib_race("c", "12:10",
+                                             result=[{"pos": 2, "num": 2}]),
+    }
+    out, reads = _run_slot_health(docs)
+    assert len(reads) == 3
+    assert out["calib_excluded"] == {"n": 2, "races": [
+        {"race_id": "c", "post_time": "12:10", "reason": "1 着なし"},
+        {"race_id": "a", "post_time": "20:50", "reason": "着順なし"}]}
+
+
+def test_slot_health_no_calib_excluded_key_when_all_in():
+    docs = {"races/20261222/b.json": _calib_race("b", "15:00")}
+    out, _ = _run_slot_health(docs)
+    assert "calib_excluded" not in out
+
+
+def test_slot_health_calib_excluded_caps_list():
+    import ingest.tools.morning_probe as mp
+    docs = {f"races/20261222/r{i:02d}.json":
+            _calib_race(f"r{i:02d}", f"{10 + i}:00", result=[])
+            for i in range(14)}
+    out, _ = _run_slot_health(docs)
+    x = out["calib_excluded"]
+    assert x["n"] == 14
+    assert len(x["races"]) == mp.EXCLUDED_LIST_MAX
+    assert x["races"][0]["race_id"] == "r00"
+
+
+def _obs_excluded():
+    return _obs(slots={"date": "20261222", "n_races": 48, "exotic": 48,
+                       "rates": {"T-45": 1.0, "T-15": 1.0},
+                       "calib_excluded": {"n": 1, "races": [
+                           {"race_id": "20261222-xx-12", "post_time": "20:50",
+                            "reason": "着順なし"}]}})
+
+
+def test_render_calib_excluded_line():
+    md = render(_obs_excluded())
+    line = [x for x in md.split("\n") if "較正外" in x]
+    assert line == ["  - 較正外 1R: 20261222-xx-12 20:50 着順なし"]
+
+
+def test_render_calib_excluded_shows_no_rates():
+    line = [x for x in render(_obs_excluded()).split("\n") if "較正外" in x][0]
+    assert "%" not in line
+    for word in ("回収", "勝率", "的中"):
+        assert word not in line
+
+
+def test_render_no_calib_excluded_line_without_key():
+    """除外が無い日・#186 より前の --prev JSON では行を出さず、落ちない。"""
+    md = render(_obs(), prev=_obs())
+    assert "較正外" not in md
