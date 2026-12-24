@@ -79,7 +79,7 @@ check-runs がすべて completed になるまで 30 秒おきに見る。赤な
 保守的に。**確信が持てないなら返す。** 壊れた PR をマージするより、健全な PR を止める方が安い。
 
 **次のどれかに当たる PR は、内容が良くてもマージしない**（コメントして人間に渡し、PR にラベル `判断待ち`）:
-- `ingest/tests/test_guards.py` や `.github/workflows/` を変更している
+- `ingest/tests/test_guards.py`、`.github/workflows/`、`prompts/`（ループ自身の指示。毎回ここから読まれる）を変更している
 - `CRAWL_DELAY_SEC`、リクエストの頻度・数・取得対象を増やす方向に変えている
 - **既存の**判定ツールの基準・閾値、`PRIOR_JUDGMENTS`、判定記録を変えている、または判定を実行している
   （新しい判定ツールを n=0 で置く事前登録はマージしてよい）

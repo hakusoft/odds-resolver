@@ -23,8 +23,9 @@ S3 へ即デプロイされ、外部の取得元サイトへのアクセスに�
 - **判定の作法（docs/judging.md）を守る。** 既存の判定ツール（`ingest/tools/judge_*.py`）の基準・閾値、
   `PRIOR_JUDGMENTS`、判定記録を変えない。判定前の仮説の率（回収率・的中率）を Issue・PR・
   morning-check の出力に出さない。判定の実行（1 回きりで取り消せない）はしない
-- **`ingest/tests/test_guards.py` と `.github/workflows/` を緩めない。** 触る必要があるなら
-  PR を作らず、Issue に理由を書いて人間に渡す
+- **`ingest/tests/test_guards.py` と `.github/workflows/` を緩めない。`prompts/` を変更しない**
+  （ループ自身の指示はここから毎回読まれる）。触る必要があるなら PR を作らず、Issue に理由を
+  書いてラベル `判断待ち` を付け、人間に渡す
 - **hakusoft-infra（EventBridge・IAM・環境変数）は対象外。** 要るなら Issue だけ作って人間に渡す
 - **二軸の独立性を守る**（docs/analysis-axes.md）。馬柱軸とオッズ軸は互いの数字を入力に取らない
 - このクラウド環境には AWS の認証情報が無く、GitHub 以外への通信もできない。本番のデータは
