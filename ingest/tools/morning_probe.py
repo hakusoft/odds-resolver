@@ -49,6 +49,8 @@ MISS_LIST_MAX = 12
 # が False を返す条件と同じ順に見る。入るかどうか自体は archive の関数で決める
 # （ここで判定を書き写すと、archive を直したときに食い違う）。
 EXCLUDED_LIST_MAX = 12
+# 「オッズ全滅」のときだけスナップショットの内訳を添える（#189）
+ODDS_EMPTY = "オッズ全滅"
 
 # 組合せの歪み（#56 / #165）の前向きログを追う券種。
 #
@@ -323,8 +325,11 @@ def slot_health(sess, bucket, date):
         d = _get_json(sess, bucket, k)
         reason = calib_exclusion(d)
         if reason is not None:
-            excluded.append({"race_id": d.get("race_id") or k.rsplit("/", 1)[-1][:-5],
-                             "post_time": d.get("post_time"), "reason": reason})
+            ex = {"race_id": d.get("race_id") or k.rsplit("/", 1)[-1][:-5],
+                  "post_time": d.get("post_time"), "reason": reason}
+            if reason == ODDS_EMPTY:
+                ex["snaps"] = snapshot_breakdown(d)
+            excluded.append(ex)
         slots = {s.get("slot") for s in (d.get("snapshots") or [])}
         for w in WATCH_SLOTS:
             if w in slots:
@@ -370,10 +375,28 @@ def calib_exclusion(race):
         return "スナップショットなし"
     if not any(r.get("pos") == 1 for r in race["result"]):
         return "1 着なし"
-    odds = race["snapshots"][-1].get("odds") or []
-    if not any(odds):
-        return "オッズ全滅"
+    if not _has_odds(race["snapshots"][-1]):
+        return ODDS_EMPTY
     return "その他"
+
+
+def _has_odds(snap):
+    """単勝オッズが 1 頭でも入っているか。archive の較正が「全滅」で落とす
+    条件（metrics.calibration_bins の逆数和 0）と同じ向きに揃える。"""
+    return any((snap or {}).get("odds") or [])
+
+
+def snapshot_breakdown(race):
+    """「オッズ全滅」のレースのスナップショットの内訳（#189）。
+
+    最後の 1 枚だけが空なのか、最初から最後まで空なのかを見分ける。
+    件数と slot のラベルだけで、率は出さない。
+    """
+    snaps = race.get("snapshots") or []
+    with_odds = [s for s in snaps if _has_odds(s)]
+    return {"n": len(snaps), "with_odds": len(with_odds),
+            "last": (snaps[-1] or {}).get("slot") if snaps else None,
+            "last_with_odds": with_odds[-1].get("slot") if with_odds else None}
 
 
 def _minutes(hhmm):
@@ -460,6 +483,15 @@ def collect():
     }
 
 
+def _snaps_note(b):
+    """較正外の行に添える内訳（#189）。件数と slot だけ。"""
+    if not b:
+        return ""
+    return (f"（スナップショット {b.get('n', 0)} 件・オッズ有り {b.get('with_odds', 0)} 件"
+            f"・最後 {b.get('last') or '?'}"
+            f"・オッズ有りの最後 {b.get('last_with_odds') or 'なし'}）")
+
+
 def render(o, prev=None):
     """Markdown。**事実だけを並べ、判断は書かない。**"""
     L = [f"## 観測 {o['generated_at_jst']} JST", "", "### 稼働", "",
@@ -500,6 +532,7 @@ def render(o, prev=None):
         x = s.get("calib_excluded")  # #186 より前の --prev JSON には無い
         if x:
             ids = ", ".join(f"{r['race_id']} {r['post_time'] or '?'} {r['reason']}"
+                            + _snaps_note(r.get("snaps"))  # #189 より前には無い
                             for r in x["races"])
             more = x["n"] - len(x["races"])
             L.append(f"  - 較正外 {x['n']}R: {ids}"

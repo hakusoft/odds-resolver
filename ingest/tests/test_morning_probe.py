@@ -660,3 +660,98 @@ def test_render_no_calib_excluded_line_without_key():
     """除外が無い日・#186 より前の --prev JSON では行を出さず、落ちない。"""
     md = render(_obs(), prev=_obs())
     assert "較正外" not in md
+
+
+# ---- 「オッズ全滅」のスナップショットの内訳（#189） ----
+
+_EMPTY = [None, None, None]
+
+
+def test_snapshot_breakdown_only_last_empty():
+    import ingest.tools.morning_probe as mp
+    race = _calib_race(snapshots=[{"slot": "T-30", "odds": [1.5, 5.0, 5.0]},
+                                  {"slot": "T-2", "odds": [1.6, 4.0, 6.0]},
+                                  {"slot": "F", "odds": _EMPTY}])
+    assert mp.calib_exclusion(race) == "オッズ全滅"
+    assert mp.snapshot_breakdown(race) == {
+        "n": 3, "with_odds": 2, "last": "F", "last_with_odds": "T-2"}
+
+
+def test_snapshot_breakdown_all_empty():
+    import ingest.tools.morning_probe as mp
+    race = _calib_race(snapshots=[{"slot": "T-45", "odds": _EMPTY},
+                                  {"slot": "F", "odds": [0, 0, 0]}])
+    assert mp.snapshot_breakdown(race) == {
+        "n": 2, "with_odds": 0, "last": "F", "last_with_odds": None}
+
+
+def test_snapshot_breakdown_tolerates_missing_odds_key():
+    import ingest.tools.morning_probe as mp
+    race = _calib_race(snapshots=[{"slot": "T-15"}, {"slot": "F", "odds": _EMPTY}])
+    assert mp.snapshot_breakdown(race)["with_odds"] == 0
+
+
+def test_has_odds_agrees_with_archive_on_last_snapshot():
+    """「オッズ有り」の式が archive の「全滅」と同じ向きか（docs/judging.md の 1）。"""
+    import ingest.archive as archive
+    import ingest.tools.morning_probe as mp
+    for odds in ([1.5, 5.0, 5.0], _EMPTY, [0, 0, 0], [None, 3.0, None]):
+        race = _calib_race(snapshots=[{"slot": "F", "odds": odds}])
+        took = archive._accumulate_calib(archive._empty_calib_set(), race)
+        assert mp._has_odds(race["snapshots"][-1]) == took
+
+
+def test_slot_health_adds_snaps_only_for_odds_empty_without_extra_reads():
+    docs = {
+        "races/20261223/a.json": _calib_race("a", "10:40", snapshots=[
+            {"slot": "T-30", "odds": [1.5, 5.0, 5.0]},
+            {"slot": "F", "odds": _EMPTY}]),
+        "races/20261223/b.json": _calib_race("b", "20:50", result=[]),
+        "races/20261223/c.json": _calib_race("c", "15:00"),
+    }
+    out, reads = _run_slot_health(docs)
+    assert len(reads) == 3
+    a, b = out["calib_excluded"]["races"]
+    assert a["snaps"] == {"n": 2, "with_odds": 1, "last": "F",
+                          "last_with_odds": "T-30"}
+    assert "snaps" not in b
+
+
+def _obs_odds_empty(snaps):
+    r = {"race_id": "20261223-xx-01", "post_time": "10:40", "reason": "オッズ全滅"}
+    if snaps is not None:
+        r["snaps"] = snaps
+    return _obs(slots={"date": "20261223", "n_races": 48, "exotic": 48,
+                       "rates": {"T-45": 1.0, "T-15": 1.0},
+                       "calib_excluded": {"n": 1, "races": [r]}})
+
+
+def test_render_odds_empty_with_breakdown():
+    md = render(_obs_odds_empty({"n": 9, "with_odds": 8, "last": "F",
+                                 "last_with_odds": "T-2"}))
+    line = [x for x in md.split("\n") if "較正外" in x]
+    assert line == ["  - 較正外 1R: 20261223-xx-01 10:40 オッズ全滅"
+                    "（スナップショット 9 件・オッズ有り 8 件・最後 F・オッズ有りの最後 T-2）"]
+
+
+def test_render_odds_empty_all_empty_says_none():
+    md = render(_obs_odds_empty({"n": 9, "with_odds": 0, "last": "F",
+                                 "last_with_odds": None}))
+    line = [x for x in md.split("\n") if "較正外" in x][0]
+    assert "オッズ有り 0 件" in line and "オッズ有りの最後 なし" in line
+
+
+def test_render_odds_empty_breakdown_shows_no_rates():
+    md = render(_obs_odds_empty({"n": 9, "with_odds": 8, "last": "F",
+                                 "last_with_odds": "T-2"}))
+    line = [x for x in md.split("\n") if "較正外" in x][0]
+    assert "%" not in line
+    for word in ("回収", "勝率", "的中"):
+        assert word not in line
+
+
+def test_render_odds_empty_without_breakdown_key():
+    """#189 より前の --prev JSON（snaps が無い）でも落ちず、内訳を付けない。"""
+    md = render(_obs_odds_empty(None), prev=_obs_odds_empty(None))
+    line = [x for x in md.split("\n") if "較正外" in x][0]
+    assert line == "  - 較正外 1R: 20261223-xx-01 10:40 オッズ全滅"
