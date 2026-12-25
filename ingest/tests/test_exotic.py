@@ -593,3 +593,15 @@ def test_exotic_edge_threshold_is_positive_side_only():
     assert EXOTIC_EDGE_THRESHOLD > 0
     assert not is_exotic_edge_pick(-3.0)      # 下側は候補にしない
     assert not is_exotic_edge_pick(-0.560)    # 平均も候補にしない
+
+
+def test_fetch_shortfall_uses_shared_function(monkeypatch):
+    """取得時の検査と朝の観測が同じ式を使う（#191）。fetch に書き写さない。"""
+    import ingest.exotic as ex
+    f = _fetch_mod(monkeypatch)
+    assert f.TRIPLE_KINDS is ex.TRIPLE_KINDS
+    seen = []
+    monkeypatch.setattr(f, "points_shortfall",
+                        lambda kind, m: seen.append((kind, m)) or "x")
+    assert f._exotic_shortfall("wide", {(1, 2): 1.5}) == "x"
+    assert seen == [("wide", {(1, 2): 1.5})]

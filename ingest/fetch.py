@@ -25,8 +25,9 @@ import boto3
 from boto3.dynamodb.conditions import Key
 
 from . import source
-from .exotic import (edges as exotic_edges, is_exotic_edge_pick_for,
-                     market_from_odds, theory_for)
+from .exotic import (TRIPLE_KINDS, edges as exotic_edges,
+                     is_exotic_edge_pick_for, market_from_odds,
+                     points_shortfall, theory_for)
 from .form import is_edge_pick, market_probabilities, race_edges
 from .metrics import support_metrics
 from .parse import (parse_exotic_matrix, parse_exotic_triple,
@@ -574,8 +575,8 @@ def _undecimalize(v):
     return v
 
 
-# 3 頭券種。parse_exotic_triple で読む（#137）。2 頭券種とページ構造が違う。
-TRIPLE_KINDS = ("sanrenfuku", "sanrentan")
+# 3 頭券種（TRIPLE_KINDS）は parse_exotic_triple で読む（#137）。2 頭券種と
+# ページ構造が違う。定義は exotic.py にある（朝の観測と点数の式を共有する・#191）
 
 # 組合せ馬券を取る券種と順序（#56）。
 #
@@ -834,30 +835,7 @@ def _record_exotic_edges(race: dict, kind: str, matrix: dict | None,
 def _exotic_shortfall(kind: str, matrix: dict | None) -> dict | None:
     """取れた点数を期待点数と突き合わせ、欠けていれば内訳を返す（#137）。
 
-    **点数が合っているだけでは正しさの証明にならないが、合わなければ
-    確実に何かが壊れている。** #137 の誤ラベル（3 頭券種を 2 頭パーサに
-    通して 364 点中 53 点）は、この検査があれば取得の時点で出ていた。
-
-    n は馬番の最大値ではなく **キーに現れた馬番の種類数** で数える。
-    取消馬が居ると番号は飛ぶので、最大値では過大な期待になる。
+    中身は `exotic.points_shortfall`。朝の観測（morning_probe）も同じ関数で
+    焼けたデータを数えるので、期待点数の式はそこにだけ置く（#191）。
     """
-    if not matrix:
-        return None
-    nums = {x for k in matrix for x in k}
-    n = len(nums)
-    if kind in TRIPLE_KINDS:
-        if n < 3:
-            return None
-        expect = n * (n - 1) * (n - 2)
-        if kind == "sanrenfuku":
-            expect //= 6
-    else:
-        if n < 2:
-            return None
-        expect = n * (n - 1)
-        if kind in ("umafuku", "wide"):
-            expect //= 2
-    got = len(matrix)
-    if got >= expect:
-        return None
-    return {"n": n, "got": got, "expect": expect}
+    return points_shortfall(kind, matrix)
