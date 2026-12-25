@@ -332,3 +332,42 @@ def is_exotic_edge_pick_for(kind: str, e: float | None) -> bool:
     """
     t = exotic_threshold(kind)
     return t is not None and e is not None and e >= t
+
+
+# 3 頭券種（#137）。fetch はこれでパーサを選び、点数の式もこれで分ける。
+TRIPLE_KINDS = ("sanrenfuku", "sanrentan")
+
+
+def points_shortfall(kind: str, matrix: dict | None) -> dict | None:
+    """取れた点数を期待点数と突き合わせ、欠けていれば内訳を返す（#137）。
+
+    **点数が合っているだけでは正しさの証明にならないが、合わなければ
+    確実に何かが壊れている。** #137 の誤ラベル（3 頭券種を 2 頭パーサに
+    通して 364 点中 53 点）は、この検査があれば取得の時点で出ていた。
+
+    n は馬番の最大値ではなく **キーに現れた馬番の種類数** で数える。
+    取消馬が居ると番号は飛ぶので、最大値では過大な期待になる。
+
+    取得時（fetch）と、焼けたデータを数える朝の観測（morning_probe・#191）の
+    両方がこれを使う。式を書き写すと片方だけ直したときに食い違う。
+    """
+    if not matrix:
+        return None
+    nums = {x for k in matrix for x in k}
+    n = len(nums)
+    if kind in TRIPLE_KINDS:
+        if n < 3:
+            return None
+        expect = n * (n - 1) * (n - 2)
+        if kind == "sanrenfuku":
+            expect //= 6
+    else:
+        if n < 2:
+            return None
+        expect = n * (n - 1)
+        if kind in ("umafuku", "wide"):
+            expect //= 2
+    got = len(matrix)
+    if got >= expect:
+        return None
+    return {"n": n, "got": got, "expect": expect}

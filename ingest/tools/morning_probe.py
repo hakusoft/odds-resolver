@@ -52,6 +52,9 @@ EXCLUDED_LIST_MAX = 12
 # 「オッズ全滅」のときだけスナップショットの内訳を添える（#189）
 ODDS_EMPTY = "オッズ全滅"
 
+# 組合せの点数の欠け（#191）。欠けたレースの例をこの件数まで並べる
+SHORT_LIST_MAX = 5
+
 # 組合せの歪み（#56 / #165）の前向きログを追う券種。
 #
 # **基準（n と的中数）は judge_exotic_edge から読む。** ここに書き写すと
@@ -319,6 +322,7 @@ def slot_health(sess, bucket, date):
         return {"date": date, "n_races": 0}
     have = collections.Counter()
     exotic = 0
+    kinds = {}
     races = []
     excluded = []
     for k in keys:
@@ -336,12 +340,23 @@ def slot_health(sess, bucket, date):
                 have[w] += 1
         if d.get("exotic"):
             exotic += 1
-        races.append({"race_id": d.get("race_id") or k.rsplit("/", 1)[-1][:-5],
+        rid = d.get("race_id") or k.rsplit("/", 1)[-1][:-5]
+        for kind, short in exotic_points(d).items():
+            kc = kinds.setdefault(kind, {"n": 0, "short": []})
+            kc["n"] += 1
+            if short:
+                kc["short"].append({"race_id": rid, **short})
+        races.append({"race_id": rid,
                       "post_time": d.get("post_time"),
                       "got": MISS_SLOT in slots})
     n = len(keys)
     out = {"date": date, "n_races": n, "exotic": exotic,
            "rates": {w: round(have[w] / n, 3) for w in WATCH_SLOTS}}
+    if kinds:
+        out["exotic_kinds"] = {
+            kind: {"n": v["n"], "short": len(v["short"]),
+                   "races": v["short"][:SHORT_LIST_MAX]}
+            for kind, v in sorted(kinds.items())}
     miss = miss_crowding(races)
     if miss:
         out["miss"] = miss
@@ -351,6 +366,31 @@ def slot_health(sess, bucket, date):
                                      r["race_id"] or ""))
         out["calib_excluded"] = {"n": len(excluded),
                                  "races": excluded[:EXCLUDED_LIST_MAX]}
+    return out
+
+
+def exotic_points(race):
+    """券種ごとの点数の欠け（#191）。{券種: None（欠け無し）| {n, got, expect}}。
+
+    焼けたデータのキーは "1-2" のような文字列なので馬番の組に戻してから、
+    取得時と同じ `exotic.points_shortfall` で数える（式を書き写さない）。
+
+    **保存時にオッズ 0 の組は落としている**（fetch._run_exotic）ので、ここで
+    出る欠けには「売れていない組」も含まれる。取得時の欠けとは一致しない
+    ことがある。件数だけで、率は出さない。
+    """
+    from ..exotic import points_shortfall
+    out = {}
+    for kind, pts in (race.get("exotic") or {}).items():
+        if not pts:
+            continue
+        matrix = {}
+        for key, v in pts.items():
+            try:
+                matrix[tuple(int(x) for x in str(key).split("-"))] = v
+            except ValueError:
+                continue
+        out[kind] = points_shortfall(kind, matrix)
     return out
 
 
@@ -492,6 +532,18 @@ def _snaps_note(b):
             f"・オッズ有りの最後 {b.get('last_with_odds') or 'なし'}）")
 
 
+def _kind_note(kind, v):
+    """「組合せの点数」の 1 券種ぶん（#191）。件数と got/expect だけ。"""
+    note = f"{kind} {v['n']}R（欠け {v['short']}R"
+    if v["races"]:
+        note += ": " + ", ".join(f"{r['race_id']} {r['got']}/{r['expect']}"
+                                 for r in v["races"])
+        more = v["short"] - len(v["races"])
+        if more > 0:
+            note += f" ほか {more}R"
+    return note + "）"
+
+
 def render(o, prev=None):
     """Markdown。**事実だけを並べ、判断は書かない。**"""
     L = [f"## 観測 {o['generated_at_jst']} JST", "", "### 稼働", "",
@@ -529,6 +581,10 @@ def render(o, prev=None):
                      f"他レース 中央値 {f(m['crowd_median_missed'])} / 取れたレース"
                      f" 中央値 {f(m['crowd_median_got'])}）: {ids}"
                      + (f" ほか {more}R" if more > 0 else ""))
+        ek = s.get("exotic_kinds")  # #191 より前の --prev JSON には無い
+        if ek:
+            L.append("  - 組合せの点数: "
+                     + " / ".join(_kind_note(k, v) for k, v in ek.items()))
         x = s.get("calib_excluded")  # #186 より前の --prev JSON には無い
         if x:
             ids = ", ".join(f"{r['race_id']} {r['post_time'] or '?'} {r['reason']}"

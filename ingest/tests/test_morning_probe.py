@@ -755,3 +755,129 @@ def test_render_odds_empty_without_breakdown_key():
     md = render(_obs_odds_empty(None), prev=_obs_odds_empty(None))
     line = [x for x in md.split("\n") if "較正外" in x][0]
     assert line == "  - 較正外 1R: 20261223-xx-01 10:40 オッズ全滅"
+
+
+# ---- 組合せの券種ごとの R と点数の欠け（#191） ----
+
+def _pairs(nums, ordered):
+    from itertools import combinations, permutations
+    gen = permutations(nums, 2) if ordered else combinations(nums, 2)
+    return {"-".join(str(x) for x in c): 12.3 for c in gen}
+
+
+def test_exotic_points_complete_is_none():
+    """全組揃っていれば欠け無し（None）。保存キーは "1-2" の文字列。"""
+    import ingest.tools.morning_probe as mp
+    race = {"exotic": {"umatan": _pairs(range(1, 9), True),      # 8*7 = 56
+                       "wide": _pairs(range(1, 9), False)}}      # 8C2 = 28
+    assert mp.exotic_points(race) == {"umatan": None, "wide": None}
+
+
+def test_exotic_points_counts_shortfall():
+    import ingest.tools.morning_probe as mp
+    wide = _pairs(range(1, 11), False)                          # 10C2 = 45
+    for key in list(wide)[:5]:
+        del wide[key]
+    out = mp.exotic_points({"exotic": {"wide": wide}})
+    assert out == {"wide": {"n": 10, "got": 40, "expect": 45}}
+
+
+def test_exotic_points_scratched_number_is_not_shortfall():
+    """取消で馬番が飛んでも欠けにしない（n は馬番の種類数・#137 と同じ）。"""
+    import ingest.tools.morning_probe as mp
+    race = {"exotic": {"umatan": _pairs([1, 2, 3, 5], True)}}
+    assert mp.exotic_points(race) == {"umatan": None}
+
+
+def test_exotic_points_agrees_with_fetch_shortfall():
+    """焼けたデータの数え方が、取得時の検査（fetch）と同じ式であること。"""
+    import ingest.tools.morning_probe as mp
+    from ingest.exotic import points_shortfall
+    from itertools import permutations
+    matrix = {p: 1.5 for p in list(permutations(range(1, 8), 2))[:30]}
+    stored = {"-".join(str(x) for x in k): v for k, v in matrix.items()}
+    assert (mp.exotic_points({"exotic": {"umatan": stored}})["umatan"]
+            == points_shortfall("umatan", matrix))
+
+
+def test_exotic_points_ignores_missing_and_empty():
+    import ingest.tools.morning_probe as mp
+    assert mp.exotic_points({}) == {}
+    assert mp.exotic_points({"exotic": None}) == {}
+    assert mp.exotic_points({"exotic": {"wide": {}}}) == {}
+
+
+def test_slot_health_counts_exotic_kinds_without_extra_reads():
+    short_wide = _pairs(range(1, 9), False)
+    del short_wide["1-2"]
+    docs = {
+        "races/20261222/a.json": _calib_race(
+            "a", "10:40", exotic={"umatan": _pairs(range(1, 9), True),
+                                  "wide": short_wide}),
+        "races/20261222/b.json": _calib_race(
+            "b", "11:10", exotic={"umatan": _pairs(range(1, 9), True)}),
+        "races/20261222/c.json": _calib_race("c", "11:40"),
+    }
+    out, reads = _run_slot_health(docs)
+    assert len(reads) == 3
+    assert out["exotic"] == 2
+    assert out["exotic_kinds"] == {
+        "umatan": {"n": 2, "short": 0, "races": []},
+        "wide": {"n": 1, "short": 1, "races": [
+            {"race_id": "a", "n": 8, "got": 27, "expect": 28}]}}
+
+
+def test_slot_health_exotic_kinds_caps_list():
+    import ingest.tools.morning_probe as mp
+    short = _pairs(range(1, 9), False)
+    del short["1-2"]
+    docs = {f"races/20261222/r{i:02d}.json":
+            _calib_race(f"r{i:02d}", f"{10 + i}:00", exotic={"wide": dict(short)})
+            for i in range(8)}
+    out, _ = _run_slot_health(docs)
+    w = out["exotic_kinds"]["wide"]
+    assert w["n"] == 8 and w["short"] == 8
+    assert len(w["races"]) == mp.SHORT_LIST_MAX
+
+
+def test_slot_health_no_exotic_kinds_key_without_exotic():
+    docs = {"races/20261222/b.json": _calib_race("b", "15:00")}
+    out, _ = _run_slot_health(docs)
+    assert "exotic_kinds" not in out
+
+
+def _obs_kinds(kinds):
+    return _obs(slots={"date": "20261224", "n_races": 47, "exotic": 47,
+                       "rates": {"T-45": 1.0, "T-15": 1.0},
+                       "exotic_kinds": kinds})
+
+
+def test_render_exotic_kinds_line():
+    md = render(_obs_kinds({"umatan": {"n": 47, "short": 0, "races": []},
+                            "wide": {"n": 46, "short": 0, "races": []}}))
+    line = [x for x in md.split("\n") if "組合せの点数" in x]
+    assert line == ["  - 組合せの点数: umatan 47R（欠け 0R） / wide 46R（欠け 0R）"]
+
+
+def test_render_exotic_kinds_lists_shortfall_and_rest():
+    md = render(_obs_kinds({"wide": {"n": 47, "short": 7, "races": [
+        {"race_id": f"20261224-xx-{i:02d}", "n": 10, "got": 40, "expect": 45}
+        for i in range(1, 6)]}}))
+    line = [x for x in md.split("\n") if "組合せの点数" in x][0]
+    assert "wide 47R（欠け 7R: 20261224-xx-01 40/45" in line
+    assert line.endswith("ほか 2R）")
+
+
+def test_render_exotic_kinds_shows_no_rates_or_verdict():
+    md = render(_obs_kinds({"wide": {"n": 47, "short": 1, "races": [
+        {"race_id": "20261224-xx-01", "n": 10, "got": 40, "expect": 45}]}}))
+    line = [x for x in md.split("\n") if "組合せの点数" in x][0]
+    assert "%" not in line
+    for word in ("回収", "勝率", "的中", "異常", "効果"):
+        assert word not in line
+
+
+def test_render_no_exotic_kinds_line_without_key():
+    """#191 より前の --prev JSON（exotic_kinds が無い）でも落ちず、行を出さない。"""
+    md = render(_obs(), prev=_obs())
+    assert "組合せの点数" not in md
