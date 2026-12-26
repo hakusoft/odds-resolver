@@ -821,6 +821,8 @@ def test_slot_health_counts_exotic_kinds_without_extra_reads():
     out, reads = _run_slot_health(docs)
     assert len(reads) == 3
     assert out["exotic"] == 2
+    # 欠けた組の人気の内訳（#193）は別のテストで見る
+    assert out["exotic_kinds"]["wide"].pop("missing")["pairs"] == 1
     assert out["exotic_kinds"] == {
         "umatan": {"n": 2, "short": 0, "races": []},
         "wide": {"n": 1, "short": 1, "races": [
@@ -881,3 +883,119 @@ def test_render_no_exotic_kinds_line_without_key():
     """#191 より前の --prev JSON（exotic_kinds が無い）でも落ちず、行を出さない。"""
     md = render(_obs(), prev=_obs())
     assert "組合せの点数" not in md
+
+
+# ---- 馬単の欠けた組を単勝人気で分ける（#193） ----
+
+def _pop_race(odds, exotic, nums=None):
+    nums = nums or list(range(1, len(odds) + 1))
+    return {"race_id": "20261225-xx-01", "post_time": "15:00",
+            "horses": [{"num": n} for n in nums],
+            "snapshots": [{"slot": "T-15", "odds": [9.9] * len(odds)},
+                          {"slot": "F", "odds": odds}],
+            "exotic": exotic}
+
+
+def test_win_popularity_uses_last_snapshot_with_odds_and_ties():
+    import ingest.tools.morning_probe as mp
+    race = _pop_race([2.0, 5.0, 5.0, None], {})
+    race["snapshots"].append({"slot": "X", "odds": [None] * 4})  # 全滅は飛ばす
+    ranks, field = mp.win_popularity(race)
+    assert ranks == {1: 1, 2: 2, 3: 2}
+    assert field == 3
+
+
+def test_missing_by_popularity_classifies_pairs():
+    import ingest.tools.morning_probe as mp
+    um = _pairs(range(1, 7), True)          # 6 頭・30 点
+    for key in ("5-6", "6-5", "1-6"):       # 下位同士 2 組 + 1 番人気を含む 1 組
+        del um[key]
+    race = _pop_race([1.5, 3.0, 6.0, 10.0, 50.0, 99.0], {"umatan": um})
+    got = mp.missing_by_popularity(race, "umatan")
+    assert got["pairs"] == 3
+    assert got["both_low"] == 2
+    assert got["other"] == 1
+    assert got["no_odds"] == 0
+    assert got["examples"] == [{"pair": "1-6", "ranks": [1, 6]}]
+    # 欠けの数は points_shortfall の expect - got と一致する
+    short = mp.exotic_points(race)["umatan"]
+    assert got["pairs"] == short["expect"] - short["got"]
+
+
+def test_missing_by_popularity_wide_is_unordered_and_no_odds():
+    import ingest.tools.morning_probe as mp
+    wide = _pairs(range(1, 6), False)       # 5 頭・10 点
+    del wide["4-5"]
+    race = _pop_race([1.5, 3.0, 6.0, 10.0, None], {"wide": wide})
+    got = mp.missing_by_popularity(race, "wide")
+    assert got["pairs"] == 1 and got["no_odds"] == 1
+    assert got["both_low"] == 0 and got["other"] == 0
+
+
+def test_missing_by_popularity_skips_scratched_number():
+    """取消で飛んだ馬番は期待の組に入れない（points_shortfall と同じ）。"""
+    import ingest.tools.morning_probe as mp
+    race = _pop_race([2.0, 3.0, 4.0, 5.0], {"umatan": _pairs([1, 2, 3, 5], True)},
+                     nums=[1, 2, 3, 5])
+    assert mp.missing_by_popularity(race, "umatan")["pairs"] == 0
+
+
+def test_missing_by_popularity_without_snapshots():
+    import ingest.tools.morning_probe as mp
+    um = _pairs(range(1, 5), True)
+    del um["1-2"]
+    race = _pop_race([2.0, 3.0, 4.0, 5.0], {"umatan": um})
+    race["snapshots"] = []
+    got = mp.missing_by_popularity(race, "umatan")
+    assert got["pairs"] == 1 and got["no_odds"] == 1
+
+
+def test_slot_health_aggregates_missing_only_for_short_kinds():
+    import ingest.tools.morning_probe as mp
+    um = _pairs(range(1, 4), True)          # _calib_race は 3 頭
+    del um["2-3"]
+    del um["1-2"]
+    docs = {
+        "races/20261222/a.json": _calib_race(
+            "a", "10:40", exotic={"umatan": dict(um),
+                                  "wide": _pairs(range(1, 4), False)}),
+        "races/20261222/b.json": _calib_race(
+            "b", "11:10", exotic={"umatan": dict(um)}),
+    }
+    out, reads = _run_slot_health(docs)
+    assert len(reads) == 2                  # 読み出しは増やさない
+    m = out["exotic_kinds"]["umatan"]["missing"]
+    # 人気 1=1番 / 2,3=同オッズで 2 番。3 頭なので下位半分は人気 > 1.5
+    assert m["pairs"] == 4 and m["both_low"] == 2 and m["other"] == 2
+    assert len(m["examples"]) == 2
+    assert m["examples"][0] == {"race_id": "a", "pair": "1-2", "ranks": [1, 2]}
+    assert "missing" not in out["exotic_kinds"]["wide"]
+    assert mp.MISSING_OTHER_MAX == 3
+
+
+def test_render_missing_line():
+    md = render(_obs_kinds({
+        "umatan": {"n": 47, "short": 2, "races": [
+            {"race_id": "20261225-kz-03", "n": 10, "got": 89, "expect": 90},
+            {"race_id": "20261225-kz-07", "n": 10, "got": 88, "expect": 90}],
+            "missing": {"pairs": 3, "both_low": 2, "other": 1, "no_odds": 0,
+                        "examples": [{"race_id": "20261225-kz-07",
+                                      "pair": "1-9", "ranks": [1, 10]}]}},
+        "wide": {"n": 47, "short": 0, "races": []}}))
+    lines = [x for x in md.split("\n") if "欠けた組" in x]
+    assert lines == ["    - umatan の欠けた組 3 組: 両馬とも単勝人気の下位半分 2"
+                     " / それ以外 1（例 20261225-kz-07 1-9（単勝 1 番人気・10 番人気））"]
+    for word in ("%", "回収", "勝率", "的中", "異常", "効果"):
+        assert word not in lines[0]
+
+
+def test_render_missing_line_with_no_odds_and_none_for_old_json():
+    md = render(_obs_kinds({"umatan": {"n": 47, "short": 1, "races": [],
+                                       "missing": {"pairs": 1, "both_low": 0,
+                                                   "other": 0, "no_odds": 1,
+                                                   "examples": []}}}))
+    line = [x for x in md.split("\n") if "欠けた組" in x][0]
+    assert line.endswith("それ以外 0 / 単勝オッズ無し 1")
+    # #193 より前の JSON（missing が無い）では行を出さない
+    md = render(_obs_kinds({"umatan": {"n": 47, "short": 1, "races": []}}))
+    assert "欠けた組" not in md
