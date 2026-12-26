@@ -54,6 +54,8 @@ ODDS_EMPTY = "オッズ全滅"
 
 # 組合せの点数の欠け（#191）。欠けたレースの例をこの件数まで並べる
 SHORT_LIST_MAX = 5
+# 欠けた組の単勝人気（#193）。「両馬とも下位半分」以外の組の例をこの件数まで
+MISSING_OTHER_MAX = 3
 
 # 組合せの歪み（#56 / #165）の前向きログを追う券種。
 #
@@ -346,6 +348,8 @@ def slot_health(sess, bucket, date):
             kc["n"] += 1
             if short:
                 kc["short"].append({"race_id": rid, **short})
+                _add_missing(kc.setdefault("missing", _empty_missing()),
+                             rid, missing_by_popularity(d, kind))
         races.append({"race_id": rid,
                       "post_time": d.get("post_time"),
                       "got": MISS_SLOT in slots})
@@ -355,7 +359,8 @@ def slot_health(sess, bucket, date):
     if kinds:
         out["exotic_kinds"] = {
             kind: {"n": v["n"], "short": len(v["short"]),
-                   "races": v["short"][:SHORT_LIST_MAX]}
+                   "races": v["short"][:SHORT_LIST_MAX],
+                   **({"missing": v["missing"]} if v.get("missing") else {})}
             for kind, v in sorted(kinds.items())}
     miss = miss_crowding(races)
     if miss:
@@ -391,6 +396,88 @@ def exotic_points(race):
             except ValueError:
                 continue
         out[kind] = points_shortfall(kind, matrix)
+    return out
+
+
+def _empty_missing():
+    return {"pairs": 0, "both_low": 0, "other": 0, "no_odds": 0, "examples": []}
+
+
+def _add_missing(acc, rid, got):
+    """1 レースぶんの `missing_by_popularity` を券種の集計に足す（#193）。"""
+    for key in ("pairs", "both_low", "other", "no_odds"):
+        acc[key] += got[key]
+    for ex in got["examples"]:
+        if len(acc["examples"]) < MISSING_OTHER_MAX:
+            acc["examples"].append({"race_id": rid, **ex})
+
+
+def win_popularity(race):
+    """{馬番: 単勝人気（1 = 最も売れている）} と、オッズの付いた頭数（#193）。
+
+    **最後のオッズ有りスナップショット**で数える。組合せは締切 10 分前後の 1 枚
+    しか無いので時点はずれるが、人気の上下を分けるだけなら足りる。
+    同じオッズは同じ人気にする（1 + 自分より低いオッズの頭数）。
+    """
+    snaps = [s for s in (race.get("snapshots") or []) if _has_odds(s)]
+    if not snaps:
+        return {}, 0
+    odds = snaps[-1].get("odds") or []
+    pairs = []
+    for h, o in zip(race.get("horses") or [], odds):
+        try:
+            num, o = int(h["num"]), float(o)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if o > 0:
+            pairs.append((num, o))
+    ranks = {num: 1 + sum(1 for _, p in pairs if p < o) for num, o in pairs}
+    return ranks, len(pairs)
+
+
+def missing_by_popularity(race, kind):
+    """欠けた組を、2 頭の単勝人気で分けて数える（#193）。
+
+    期待の組は `exotic.points_shortfall` と同じく **キーに現れた馬番** から作る
+    （取消で飛んだ番号を期待に入れない）。分類:
+
+    - both_low: 両馬とも単勝人気が下位半分（人気 > 頭数 / 2）
+    - other: 少なくとも一方が上位半分。例を MISSING_OTHER_MAX 件まで添える
+    - no_odds: どちらかに単勝オッズが無い
+
+    件数と人気の順位だけで、率は出さない。判断もしない（売れていない組か
+    取りこぼしかは、読む側が both_low と other を見比べて決める）。
+    """
+    from itertools import combinations, permutations
+    from ..exotic import TRIPLE_KINDS
+    out = _empty_missing()
+    pts = (race.get("exotic") or {}).get(kind) or {}
+    if kind in TRIPLE_KINDS or not pts:
+        return out  # 3 頭券種は今は取っていない。2 頭の人気では分けられない
+    have = set()
+    for key in pts:
+        try:
+            have.add(tuple(int(x) for x in str(key).split("-")))
+        except ValueError:
+            continue
+    nums = sorted({x for k in have for x in k})
+    ordered = kind not in ("umafuku", "wide")
+    gen = permutations(nums, 2) if ordered else combinations(nums, 2)
+    ranks, field = win_popularity(race)
+    for pair in gen:
+        if pair in have:
+            continue
+        out["pairs"] += 1
+        rs = [ranks.get(x) for x in pair]
+        if None in rs:
+            out["no_odds"] += 1
+        elif all(r > field / 2 for r in rs):
+            out["both_low"] += 1
+        else:
+            out["other"] += 1
+            if len(out["examples"]) < MISSING_OTHER_MAX:
+                out["examples"].append({"pair": "-".join(map(str, pair)),
+                                        "ranks": rs})
     return out
 
 
@@ -544,6 +631,22 @@ def _kind_note(kind, v):
     return note + "）"
 
 
+def _missing_note(kind, m):
+    """欠けた組の単勝人気の内訳（#193）。欠けが無い券種は None。件数だけ。"""
+    if not m or not m.get("pairs"):
+        return None
+    note = (f"    - {kind} の欠けた組 {m['pairs']} 組: 両馬とも単勝人気の下位半分"
+            f" {m['both_low']} / それ以外 {m['other']}")
+    if m.get("no_odds"):
+        note += f" / 単勝オッズ無し {m['no_odds']}"
+    if m.get("examples"):
+        note += "（例 " + ", ".join(
+            f"{e['race_id']} {e['pair']}（単勝 "
+            + "・".join(f"{r} 番人気" for r in e["ranks"]) + "）"
+            for e in m["examples"]) + "）"
+    return note
+
+
 def render(o, prev=None):
     """Markdown。**事実だけを並べ、判断は書かない。**"""
     L = [f"## 観測 {o['generated_at_jst']} JST", "", "### 稼働", "",
@@ -585,6 +688,10 @@ def render(o, prev=None):
         if ek:
             L.append("  - 組合せの点数: "
                      + " / ".join(_kind_note(k, v) for k, v in ek.items()))
+            for k, v in ek.items():
+                note = _missing_note(k, v.get("missing"))  # #193 より前には無い
+                if note:
+                    L.append(note)
         x = s.get("calib_excluded")  # #186 より前の --prev JSON には無い
         if x:
             ids = ", ".join(f"{r['race_id']} {r['post_time'] or '?'} {r['reason']}"
