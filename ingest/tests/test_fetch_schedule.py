@@ -122,3 +122,34 @@ def test_update_day_closes_due_slots(monkeypatch):
     assert "T-10" not in closed                     # 未来のスロットは開けたまま
     assert written[0]["top1"] == Decimal("0.5")
     assert "last_attempt" not in written[0]
+
+
+def test_snapshot_sk_sorts_in_time_order(monkeypatch):
+    # #195: 時を 0 埋めしないと "TS#9:55" が "TS#10:41" より後ろに並び、
+    # 10:00 前の空オッズの 1 枚が「最新」になる。sk は文字列順＝時刻順であること
+    import calendar
+    f = _mod(monkeypatch)
+    jst = lambda h, m: calendar.timegm((2026, 12, 26, h - 9, m, 0, 0, 0, 0))
+    times = [jst(9, 55), jst(10, 0), jst(10, 41), jst(23, 59)]
+    sks = [f.snapshot_sk(t) for t in times]
+    assert sks[0] == "TS#09:55"
+    assert sks[2] == "TS#10:41"   # 10 時以降は旧形式と同じ
+    assert sorted(sks) == sks
+    assert f.jst_hm(times[0]) == "9:55"  # 表示用の time は変えない
+
+
+def test_append_snapshot_uses_padded_sk(monkeypatch):
+    import calendar
+    f = _mod(monkeypatch)
+    written = []
+
+    class FakeTable:
+        def put_item(self, Item):
+            written.append(Item)
+
+    monkeypatch.setattr(f, "_TABLE", FakeTable())
+    now = calendar.timegm((2026, 12, 26, 0, 55, 0, 0, 0, 0))  # 9:55 JST
+    f._append_snapshot("x", now, {"horses": [], "odds": [None, None]},
+                       False, "T-45")
+    assert written[0]["sk"] == "TS#09:55"
+    assert written[0]["time"] == "9:55"
