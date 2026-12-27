@@ -63,6 +63,18 @@ def jst_hm(ts: float) -> str:
     return f"{lt.tm_hour}:{lt.tm_min:02d}"
 
 
+def snapshot_sk(ts: float) -> str:
+    """スナップショットの sk。時を 0 埋めする（#195）。
+
+    `jst_hm` は表示用で時を 0 埋めしない（"9:55"）。sk にそのまま使うと
+    文字列順で "TS#9:55" が "TS#10:41" より後ろに並び、10:00 前の 1 枚が
+    「最新」として扱われる。10 時以降は "TS#10:41" のまま変わらないので、
+    旧形式の項目と混ざっても順序は崩れない。
+    """
+    lt = time.gmtime(ts + 9 * 3600)
+    return f"TS#{lt.tm_hour:02d}:{lt.tm_min:02d}"
+
+
 def jst_today(ts: float) -> str:
     return time.strftime("%Y%m%d", time.gmtime(ts + 9 * 3600))
 
@@ -302,7 +314,7 @@ def _append_snapshot(race_id: str, now: float, parsed: dict,
     expires_at = int(now) + _TTL_DAYS * 24 * 3600
     item = {
         "pk": f"RACE#{race_id}",
-        "sk": f"TS#{jst_hm(now)}",
+        "sk": snapshot_sk(now),
         "time": jst_hm(now),
         "slot": slot_label,
         "fetched_at": Decimal(str(int(now))),

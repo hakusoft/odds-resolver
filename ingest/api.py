@@ -89,7 +89,7 @@ def _race(rid: str) -> dict:
     snaps = [i for i in items if i["sk"].startswith("TS#")]
     horses, snapshots = [], []
     if snaps:
-        snaps.sort(key=lambda x: x["sk"])
+        snaps.sort(key=lambda x: _ts_order(x["sk"]))
         first = snaps[0]
         horses = [{"num": int(h["num"]), "name": h["name"]} for h in first["horses"]]
         snapshots = [{
@@ -144,6 +144,19 @@ def _race(rid: str) -> dict:
                                        if k not in ("pk", "sk", "expires_at")})
                                for e in xedges]
     return out
+
+
+def _ts_order(sk: str):
+    """スナップショット sk（"TS#H:MM" / "TS#HH:MM"）の時刻順の並べ替えキー。
+
+    旧形式は時を 0 埋めしておらず、文字列順だと "TS#9:55" が "TS#10:41" より
+    後ろに並ぶ（#195）。TTL 内の旧項目や再焼きでも崩れないよう数値で比べる。
+    """
+    try:
+        h, m = sk[3:].split(":")
+        return (0, int(h), int(m))
+    except (ValueError, IndexError):
+        return (1, 0, 0, sk)
 
 
 def _plain(obj):
