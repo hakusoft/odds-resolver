@@ -52,6 +52,9 @@ EXCLUDED_LIST_MAX = 12
 # 「オッズ全滅」のときだけスナップショットの内訳を添える（#189）
 ODDS_EMPTY = "オッズ全滅"
 
+# 「着順なし」のときだけ前日の DAY 器の回収状態を添える（#197）
+NO_RESULT = "着順なし"
+
 # 組合せの点数の欠け（#191）。欠けたレースの例をこの件数まで並べる
 SHORT_LIST_MAX = 5
 # 欠けた組の単勝人気（#193）。「両馬とも下位半分」以外の組の例をこの件数まで
@@ -120,6 +123,14 @@ def data_bucket(sess):
 def today_container(sess, date=None):
     """当日の器。会場ごとの内訳も返す。"""
     date = date or jst_today()
+    items = _day_items(sess, date)
+    venues = collections.Counter(i["venue"]["S"] for i in items if "venue" in i)
+    return {"date": date, "n_races": len(items), "venues": dict(venues)}
+
+
+def _day_items(sess, date):
+    """DAY 器の生の item（DynamoDB の型付き表現）。当日の器と、着順なしの
+    レースの回収状態（#197）で共用する。"""
     ddb = sess.client("dynamodb")
     items, key = [], None
     while True:
@@ -133,8 +144,7 @@ def today_container(sess, date=None):
         key = r.get("LastEvaluatedKey")
         if not key:
             break
-    venues = collections.Counter(i["venue"]["S"] for i in items if "venue" in i)
-    return {"date": date, "n_races": len(items), "venues": dict(venues)}
+    return items
 
 
 def _get_json(sess, bucket, key):
@@ -365,6 +375,8 @@ def slot_health(sess, bucket, date):
     miss = miss_crowding(races)
     if miss:
         out["miss"] = miss
+    if any(x["reason"] == NO_RESULT for x in excluded):
+        _add_result_states(sess, date, excluded)
     if excluded:
         excluded.sort(key=lambda r: (_minutes(r["post_time"]) is None,
                                      _minutes(r["post_time"]) or 0,
@@ -497,7 +509,7 @@ def calib_exclusion(race):
     except Exception as e:  # 観測は落とさない。archive でも同じく落ちるはず
         return f"集計で例外（{type(e).__name__}）"
     if not race.get("result"):
-        return "着順なし"
+        return NO_RESULT
     if not race.get("snapshots"):
         return "スナップショットなし"
     if not any(r.get("pos") == 1 for r in race["result"]):
@@ -505,6 +517,71 @@ def calib_exclusion(race):
     if not _has_odds(race["snapshots"][-1]):
         return ODDS_EMPTY
     return "その他"
+
+
+def _add_result_states(sess, date, excluded):
+    """着順なしの較正外レースに、前日の DAY 器の回収状態を付ける（#197）。
+
+    DAY 器は 1 回だけ query する。読めなくても観測は落とさない。
+    """
+    try:
+        items = {i["race_id"]["S"]: i for i in _day_items(sess, date)
+                 if "race_id" in i}
+    except Exception:  # 観測は落とさない
+        items = None
+    for x in excluded:
+        if x["reason"] == NO_RESULT:
+            x["result_state"] = result_state(
+                None if items is None else items.get(x["race_id"]),
+                readable=items is not None)
+
+
+def _jst_hhmm(epoch):
+    t = datetime.datetime.fromtimestamp(int(epoch) + 9 * 3600, datetime.UTC)
+    return t.strftime("%H:%M")
+
+
+def result_state(item, readable=True):
+    """DAY 器の item（DynamoDB の型付き表現）から着順の回収状態を返す（#197）。
+
+    fetch._pick_result が見る属性（result_ok / result_attempt / source_key）
+    と同じものを見る。状態と最後の試行時刻（JST）だけ。
+    """
+    if not readable:
+        return {"state": "unreadable"}
+    if item is None:
+        return {"state": "no_item"}
+    if (item.get("result_ok") or {}).get("BOOL"):
+        return {"state": "collected"}
+    last = (item.get("result_attempt") or {}).get("N")
+    if last is not None:
+        try:
+            return {"state": "attempted", "last": _jst_hhmm(float(last))}
+        except (TypeError, ValueError, OverflowError):
+            return {"state": "attempted", "last": None}
+    if not (item.get("source_key") or {}).get("S"):
+        return {"state": "no_source_key"}
+    return {"state": "not_tried"}
+
+
+_RESULT_STATE_LABEL = {
+    "collected": "回収済み",
+    "attempted": "回収を試みて取れず",
+    "not_tried": "未試行",
+    "no_source_key": "取得キーなし",
+    "no_item": "器なし",
+    "unreadable": "器を読めず",
+}
+
+
+def _result_state_note(st):
+    """較正外の行に添える器の状態（#197）。状態と時刻だけ。"""
+    if not st:
+        return ""
+    label = _RESULT_STATE_LABEL.get(st.get("state"), str(st.get("state")))
+    if st.get("state") == "attempted":
+        label += f"・最後 {st.get('last') or '?'}"
+    return f"（器: {label}）"
 
 
 def _has_odds(snap):
@@ -696,6 +773,7 @@ def render(o, prev=None):
         if x:
             ids = ", ".join(f"{r['race_id']} {r['post_time'] or '?'} {r['reason']}"
                             + _snaps_note(r.get("snaps"))  # #189 より前には無い
+                            + _result_state_note(r.get("result_state"))  # #197 より前には無い
                             for r in x["races"])
             more = x["n"] - len(x["races"])
             L.append(f"  - 較正外 {x['n']}R: {ids}"
