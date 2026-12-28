@@ -585,7 +585,9 @@ def test_calib_exclusion_does_not_raise():
     assert got is not None
 
 
-def _run_slot_health(docs):
+def _run_slot_health(docs, day_items=None, day_queries=None):
+    """day_items: 前日の DAY 器（#197）。呼ばれた日付は day_queries に積む。
+    例外を入れると query が失敗した扱いになる。"""
     import ingest.tools.morning_probe as mp
     reads = []
 
@@ -593,13 +595,21 @@ def _run_slot_health(docs):
         reads.append(key)
         return docs[key]
 
-    orig_keys, orig_get = mp._list_keys, mp._get_json
+    def _day(sess, date):
+        if day_queries is not None:
+            day_queries.append(date)
+        if isinstance(day_items, Exception):
+            raise day_items
+        return day_items or []
+
+    orig = mp._list_keys, mp._get_json, mp._day_items
     try:
         mp._list_keys = lambda s, b, p: list(docs)
         mp._get_json = _get
+        mp._day_items = _day
         out = mp.slot_health(object(), "b", "20261222")
     finally:
-        mp._list_keys, mp._get_json = orig_keys, orig_get
+        mp._list_keys, mp._get_json, mp._day_items = orig
     return out, reads
 
 
@@ -614,7 +624,8 @@ def test_slot_health_lists_calib_excluded_without_extra_reads():
     assert len(reads) == 3
     assert out["calib_excluded"] == {"n": 2, "races": [
         {"race_id": "c", "post_time": "12:10", "reason": "1 着なし"},
-        {"race_id": "a", "post_time": "20:50", "reason": "着順なし"}]}
+        {"race_id": "a", "post_time": "20:50", "reason": "着順なし",
+         "result_state": {"state": "no_item"}}]}
 
 
 def test_slot_health_no_calib_excluded_key_when_all_in():
@@ -999,3 +1010,123 @@ def test_render_missing_line_with_no_odds_and_none_for_old_json():
     # #193 より前の JSON（missing が無い）では行を出さない
     md = render(_obs_kinds({"umatan": {"n": 47, "short": 1, "races": []}}))
     assert "欠けた組" not in md
+
+
+# ---- 「着順なし」の較正外レースに前日の器の回収状態（#197） ----
+
+def _item(rid, **attrs):
+    it = {"pk": {"S": f"DAY#{rid[:8]}"}, "race_id": {"S": rid},
+          "source_key": {"S": "k"}}
+    it.update(attrs)
+    return it
+
+
+def test_result_state_classifies_like_pick_result():
+    import ingest.tools.morning_probe as mp
+    rs = mp.result_state
+    assert rs(_item("r", result_ok={"BOOL": True})) == {"state": "collected"}
+    # 1798336000 = 2026-12-27 01:46:40 UTC = 10:46 JST
+    assert rs(_item("r", result_attempt={"N": "1798336000"})) == {
+        "state": "attempted", "last": "10:46"}
+    assert rs(_item("r")) == {"state": "not_tried"}
+    no_key = _item("r")
+    del no_key["source_key"]
+    assert rs(no_key) == {"state": "no_source_key"}
+    assert rs(None) == {"state": "no_item"}
+    assert rs(None, readable=False) == {"state": "unreadable"}
+
+
+def test_result_state_ok_wins_over_attempt():
+    """fetch は回収できたら result_attempt を消すが、残っていても回収済み。"""
+    import ingest.tools.morning_probe as mp
+    it = _item("r", result_ok={"BOOL": True}, result_attempt={"N": "1798336000"})
+    assert mp.result_state(it) == {"state": "collected"}
+
+
+def test_result_state_tolerates_broken_attempt():
+    import ingest.tools.morning_probe as mp
+    it = _item("r", result_attempt={"N": "x"})
+    assert mp.result_state(it) == {"state": "attempted", "last": None}
+
+
+def test_slot_health_adds_result_state_only_for_no_result():
+    docs = {
+        "races/20261227/a.json": _calib_race("a", "12:35", result=[]),
+        "races/20261227/b.json": _calib_race("b", "13:15", result=None),
+        "races/20261227/c.json": _calib_race(
+            "c", "10:40", snapshots=[{"slot": "F", "odds": _EMPTY}]),
+        "races/20261227/d.json": _calib_race("d", "15:00"),
+    }
+    q = []
+    items = [_item("a", result_attempt={"N": "1798336000"}),
+             _item("b", result_ok={"BOOL": True}), _item("c"), _item("d")]
+    out, reads = _run_slot_health(docs, day_items=items, day_queries=q)
+    assert len(reads) == 4
+    assert q == ["20261222"]  # 1 回だけ・観測対象の日
+    c, a, b = out["calib_excluded"]["races"]
+    assert a["result_state"] == {"state": "attempted", "last": "10:46"}
+    assert b["result_state"] == {"state": "collected"}
+    assert "result_state" not in c
+
+
+def test_slot_health_no_day_query_without_no_result():
+    docs = {"races/20261227/c.json": _calib_race(
+                "c", "10:40", snapshots=[{"slot": "F", "odds": _EMPTY}]),
+            "races/20261227/d.json": _calib_race("d", "15:00")}
+    q = []
+    out, _ = _run_slot_health(docs, day_items=[], day_queries=q)
+    assert q == []
+    assert "result_state" not in out["calib_excluded"]["races"][0]
+
+
+def test_slot_health_day_query_failure_does_not_break():
+    docs = {"races/20261227/a.json": _calib_race("a", "12:35", result=[])}
+    out, _ = _run_slot_health(docs, day_items=RuntimeError("denied"))
+    assert out["calib_excluded"]["races"][0]["result_state"] == {
+        "state": "unreadable"}
+
+
+def _obs_no_result(st):
+    r = {"race_id": "20261227-xx-01", "post_time": "12:35", "reason": "着順なし"}
+    if st is not None:
+        r["result_state"] = st
+    return _obs(slots={"date": "20261227", "n_races": 33, "exotic": 33,
+                       "rates": {"T-45": 1.0, "T-15": 1.0},
+                       "calib_excluded": {"n": 1, "races": [r]}})
+
+
+def test_render_no_result_with_state():
+    cases = {
+        "collected": "（器: 回収済み）",
+        "not_tried": "（器: 未試行）",
+        "no_source_key": "（器: 取得キーなし）",
+        "no_item": "（器: 器なし）",
+        "unreadable": "（器: 器を読めず）",
+    }
+    for state, note in cases.items():
+        line = [x for x in render(_obs_no_result({"state": state})).split("\n")
+                if "較正外" in x]
+        assert line == ["  - 較正外 1R: 20261227-xx-01 12:35 着順なし" + note]
+
+
+def test_render_no_result_attempted_shows_last_time():
+    md = render(_obs_no_result({"state": "attempted", "last": "09:31"}))
+    line = [x for x in md.split("\n") if "較正外" in x][0]
+    assert line.endswith("着順なし（器: 回収を試みて取れず・最後 09:31）")
+    md = render(_obs_no_result({"state": "attempted", "last": None}))
+    assert "最後 ?" in md
+
+
+def test_render_no_result_state_shows_no_rates():
+    line = [x for x in render(_obs_no_result({"state": "collected"})).split("\n")
+            if "較正外" in x][0]
+    assert "%" not in line
+    for word in ("回収率", "勝率", "的中"):
+        assert word not in line
+
+
+def test_render_no_result_without_state_key():
+    """#197 より前の --prev JSON（result_state が無い）でも落ちず、何も付けない。"""
+    md = render(_obs_no_result(None), prev=_obs_no_result(None))
+    line = [x for x in md.split("\n") if "較正外" in x][0]
+    assert line == "  - 較正外 1R: 20261227-xx-01 12:35 着順なし"
