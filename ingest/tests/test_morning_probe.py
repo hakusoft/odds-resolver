@@ -1130,3 +1130,161 @@ def test_render_no_result_without_state_key():
     md = render(_obs_no_result(None), prev=_obs_no_result(None))
     line = [x for x in md.split("\n") if "較正外" in x][0]
     assert line == "  - 較正外 1R: 20261227-xx-01 12:35 着順なし"
+
+
+# ---- 前日の着順の回収と焼成の突き合わせ（#199） ----
+
+def _run_result_sync(races, fetched):
+    """fetched: {race_id: epoch | None}。例外を入れると Query が失敗した扱い。"""
+    import ingest.tools.morning_probe as mp
+    asked = []
+
+    def _fa(sess, rid):
+        asked.append(rid)
+        if isinstance(fetched, Exception):
+            raise fetched
+        return fetched.get(rid)
+
+    orig = mp._result_fetched_at
+    try:
+        mp._result_fetched_at = _fa
+        return mp.result_sync(object(), races), asked
+    finally:
+        mp._result_fetched_at = orig
+
+
+# 1798336000 = 2026-12-27 10:46 JST
+_T_0158 = 1798336000 - (8 * 60 + 48) * 60   # 01:58 JST
+_T_0305 = 1798336000 - (7 * 60 + 41) * 60   # 03:05 JST
+
+
+def test_result_sync_classifies_baked_unbaked_missing():
+    races = [{"race_id": "b", "post_time": "13:00", "baked": True},
+             {"race_id": "a", "post_time": "12:00", "baked": False},
+             {"race_id": "c", "post_time": "14:00", "baked": False}]
+    out, asked = _run_result_sync(races, {"b": _T_0158, "a": _T_0305})
+    assert sorted(asked) == ["a", "b", "c"]
+    assert (out["n"], out["baked"], out["unbaked"], out["missing"]) == (3, 1, 1, 1)
+    assert out["baked"] + out["unbaked"] + out["missing"] == out["n"]
+    assert out["last"] == "03:05"
+    assert out["unbaked_races"] == [
+        {"race_id": "a", "post_time": "12:00", "fetched": "03:05"}]
+    assert out["readable"] is True
+
+
+def test_result_sync_baked_without_ddb_result_still_counts_baked():
+    """TTL などで RESULT が消えていても、S3 に焼けていれば焼成に入った側。"""
+    out, _ = _run_result_sync([{"race_id": "a", "baked": True}], {})
+    assert (out["baked"], out["unbaked"], out["missing"]) == (1, 0, 0)
+    assert out["last"] is None
+
+
+def test_result_sync_lists_at_most_max():
+    import ingest.tools.morning_probe as mp
+    races = [{"race_id": f"r{i:02d}", "baked": False} for i in range(8)]
+    out, _ = _run_result_sync(races, {r["race_id"]: _T_0305 for r in races})
+    assert out["unbaked"] == 8
+    assert len(out["unbaked_races"]) == mp.UNBAKED_LIST_MAX
+
+
+def test_result_sync_query_failure_does_not_break():
+    races = [{"race_id": "a", "baked": True}, {"race_id": "b", "baked": False}]
+    out, _ = _run_result_sync(races, RuntimeError("AccessDenied"))
+    assert out["readable"] is False
+    assert out["baked"] == 1
+
+
+def test_result_sync_empty():
+    out, asked = _run_result_sync([], {})
+    assert out["n"] == 0 and asked == []
+
+
+def test_result_fetched_at_queries_result_item():
+    import ingest.tools.morning_probe as mp
+    calls = []
+
+    class _DDB:
+        def __init__(self, items):
+            self.items = items
+
+        def query(self, **kw):
+            calls.append(kw)
+            return {"Items": self.items}
+
+    class _S:
+        def __init__(self, items):
+            self.items = items
+
+        def client(self, name):
+            assert name == "dynamodb"
+            return _DDB(self.items)
+
+    assert mp._result_fetched_at(_S([{"fetched_at": {"N": "1798336000"}}]),
+                                 "20261228-xx-01") == 1798336000.0
+    kw = calls[0]
+    assert kw["ExpressionAttributeValues"] == {
+        ":p": {"S": "RACE#20261228-xx-01"}, ":s": {"S": "RESULT"}}
+    assert kw["TableName"] == "odds-resolver-hot"
+    assert mp._result_fetched_at(_S([]), "x") is None
+
+
+def test_slot_health_passes_baked_flag_to_result_sync():
+    import ingest.tools.morning_probe as mp
+    docs = {"races/20261222/a.json": _calib_race("a", "12:35", result=[]),
+            "races/20261222/b.json": _calib_race("b", "15:00")}
+    seen = []
+    orig = mp.result_sync
+    try:
+        mp.result_sync = lambda sess, races: seen.extend(races) or {"n": len(races)}
+        out, _ = _run_slot_health(docs)
+    finally:
+        mp.result_sync = orig
+    assert {r["race_id"]: r["baked"] for r in seen} == {"a": False, "b": True}
+    assert out["result_sync"] == {"n": 2}
+
+
+def _obs_sync(rs):
+    s = {"date": "20261228", "n_races": 34, "exotic": 34,
+         "rates": {"T-45": 1.0, "T-15": 1.0}}
+    if rs is not None:
+        s["result_sync"] = rs
+    return _obs(slots=s)
+
+
+def _sync_line(md):
+    return [x for x in md.split("\n") if "着順の回収" in x]
+
+
+def test_render_result_sync_line():
+    rs = {"n": 34, "baked": 34, "unbaked": 0, "missing": 0, "last": "01:58",
+          "readable": True, "unbaked_races": []}
+    assert _sync_line(render(_obs_sync(rs))) == [
+        "  - 着順の回収: 焼成に入った 34R / 回収済みだが焼成に無い 0R"
+        " / 未回収 0R・最後の回収 01:58"]
+
+
+def test_render_result_sync_lists_unbaked():
+    rs = {"n": 33, "baked": 28, "unbaked": 6, "missing": 0, "last": "03:05",
+          "readable": True,
+          "unbaked_races": [{"race_id": f"20261227-kz-0{i}", "post_time": None,
+                             "fetched": "03:05"} for i in range(1, 6)]}
+    line = _sync_line(render(_obs_sync(rs)))[0]
+    assert "回収済みだが焼成に無い 6R" in line
+    assert "20261227-kz-01 回収 03:05" in line
+    assert line.endswith("ほか 1R）")
+
+
+def test_render_result_sync_unreadable_and_no_rates():
+    rs = {"n": 34, "baked": 30, "unbaked": 0, "missing": 0, "last": None,
+          "readable": False, "unbaked_races": []}
+    line = _sync_line(render(_obs_sync(rs)))[0]
+    assert line == "  - 着順の回収: 焼成に入った 30R / DynamoDB を読めず（回収の状態は不明）"
+    assert "%" not in line
+    for word in ("回収率", "勝率", "的中"):
+        assert word not in line
+
+
+def test_render_result_sync_absent_in_old_prev():
+    """#199 より前の --prev JSON（result_sync が無い）でも落ちず、行を出さない。"""
+    md = render(_obs_sync(None), prev=_obs_sync(None))
+    assert _sync_line(md) == []
