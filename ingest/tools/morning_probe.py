@@ -55,6 +55,10 @@ ODDS_EMPTY = "オッズ全滅"
 # 「着順なし」のときだけ前日の DAY 器の回収状態を添える（#197）
 NO_RESULT = "着順なし"
 
+# 前日の着順の回収と焼成の突き合わせ（#199）。DynamoDB に着順があるのに
+# S3 view に無いレースの例をこの件数まで並べる
+UNBAKED_LIST_MAX = 5
+
 # 組合せの点数の欠け（#191）。欠けたレースの例をこの件数まで並べる
 SHORT_LIST_MAX = 5
 # 欠けた組の単勝人気（#193）。「両馬とも下位半分」以外の組の例をこの件数まで
@@ -362,7 +366,8 @@ def slot_health(sess, bucket, date):
                              rid, missing_by_popularity(d, kind))
         races.append({"race_id": rid,
                       "post_time": d.get("post_time"),
-                      "got": MISS_SLOT in slots})
+                      "got": MISS_SLOT in slots,
+                      "baked": bool(d.get("result"))})
     n = len(keys)
     out = {"date": date, "n_races": n, "exotic": exotic,
            "rates": {w: round(have[w] / n, 3) for w in WATCH_SLOTS}}
@@ -375,6 +380,7 @@ def slot_health(sess, bucket, date):
     miss = miss_crowding(races)
     if miss:
         out["miss"] = miss
+    out["result_sync"] = result_sync(sess, races)
     if any(x["reason"] == NO_RESULT for x in excluded):
         _add_result_states(sess, date, excluded)
     if excluded:
@@ -384,6 +390,88 @@ def slot_health(sess, bucket, date):
         out["calib_excluded"] = {"n": len(excluded),
                                  "races": excluded[:EXCLUDED_LIST_MAX]}
     return out
+
+
+def _result_fetched_at(sess, race_id):
+    """RACE#{id} / RESULT の fetched_at（epoch 秒）。無ければ None（#199）。
+
+    fetch._put_result が書く item。DAY 器と同じく Query で読む（読み取りだけ）。
+    """
+    ddb = sess.client("dynamodb")
+    r = ddb.query(TableName=f"{NAME}-hot",
+                  KeyConditionExpression="pk = :p AND sk = :s",
+                  ExpressionAttributeValues={":p": {"S": f"RACE#{race_id}"},
+                                             ":s": {"S": "RESULT"}},
+                  ProjectionExpression="fetched_at")
+    items = r.get("Items") or []
+    if not items:
+        return None
+    v = (items[0].get("fetched_at") or {}).get("N")
+    return float(v) if v is not None else None
+
+
+def result_sync(sess, races):
+    """前日の着順を DynamoDB（回収）と S3 view（焼成）で突き合わせる（#199）。
+
+    races: slot_health が組んだ [{race_id, post_time, baked}]。baked は
+    S3 view の result が空でないか。
+
+    - baked: 焼成に入った
+    - unbaked: DynamoDB に着順があるのに S3 view に無い（2:30 の再焼きより
+      後に回収した・前々日として回収した、のどちらか）
+    - missing: どちらにも無い
+
+    件数と時刻だけ。DynamoDB を読めなければ readable=False で返す。
+    """
+    out = {"n": len(races), "baked": 0, "unbaked": 0, "missing": 0,
+           "last": None, "readable": True, "unbaked_races": []}
+    if not races:
+        return out
+    try:
+        with futures.ThreadPoolExecutor(max_workers=8) as ex:
+            fetched = list(ex.map(lambda r: _result_fetched_at(sess, r["race_id"]),
+                                  races))
+    except Exception:  # 観測は落とさない
+        out["readable"] = False
+        out["baked"] = sum(1 for r in races if r.get("baked"))
+        return out
+    last = None
+    unbaked = []
+    for r, ts in zip(races, fetched):
+        if ts is not None:
+            last = ts if last is None else max(last, ts)
+        if r.get("baked"):
+            out["baked"] += 1
+        elif ts is not None:
+            out["unbaked"] += 1
+            unbaked.append({"race_id": r["race_id"], "post_time": r.get("post_time"),
+                            "fetched": _jst_hhmm(ts)})
+        else:
+            out["missing"] += 1
+    unbaked.sort(key=lambda x: x["race_id"] or "")
+    out["unbaked_races"] = unbaked[:UNBAKED_LIST_MAX]
+    out["last"] = _jst_hhmm(last) if last is not None else None
+    return out
+
+
+def _result_sync_line(rs):
+    """「着順の回収」の 1 行（#199）。件数と時刻だけ。"""
+    if not rs or not rs.get("n"):
+        return None
+    if not rs.get("readable", True):
+        return (f"  - 着順の回収: 焼成に入った {rs['baked']}R"
+                f" / DynamoDB を読めず（回収の状態は不明）")
+    line = (f"  - 着順の回収: 焼成に入った {rs['baked']}R"
+            f" / 回収済みだが焼成に無い {rs['unbaked']}R"
+            f" / 未回収 {rs['missing']}R・最後の回収 {rs.get('last') or 'なし'}")
+    ub = rs.get("unbaked_races") or []
+    if ub:
+        line += "（" + ", ".join(f"{x['race_id']} 回収 {x['fetched']}" for x in ub)
+        more = rs["unbaked"] - len(ub)
+        if more > 0:
+            line += f" ほか {more}R"
+        line += "）"
+    return line
 
 
 def exotic_points(race):
@@ -761,6 +849,9 @@ def render(o, prev=None):
                      f"他レース 中央値 {f(m['crowd_median_missed'])} / 取れたレース"
                      f" 中央値 {f(m['crowd_median_got'])}）: {ids}"
                      + (f" ほか {more}R" if more > 0 else ""))
+        rsl = _result_sync_line(s.get("result_sync"))  # #199 より前の --prev JSON には無い
+        if rsl:
+            L.append(rsl)
         ek = s.get("exotic_kinds")  # #191 より前の --prev JSON には無い
         if ek:
             L.append("  - 組合せの点数: "
