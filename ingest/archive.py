@@ -15,6 +15,7 @@ days.json（日付目次）は data バケット側を正とし read-modify-writ
 非開催日（器なし）は何もしない。DynamoDB からの削除は書かない（TTL 任せ）。
 """
 import json
+import math
 import os
 import time
 
@@ -52,6 +53,7 @@ def run(date: str | None = None) -> dict:
         return {"date": date, "races": 0, "note": "no races"}
 
     day_calib = _empty_calib_set()
+    day_slot_info = _empty_slot_info()
     n_scored = 0
     n_banei_scored = 0  # ばんえい（#109）は平地の n_races と別カウント
     classes = []  # 当日総括（#83）用の分類。追加クエリなしで同ループから
@@ -60,6 +62,7 @@ def run(date: str | None = None) -> dict:
         race = _race(r["race_id"])
         fetched.append(race)
         _put(f"races/{r['race_id']}.json", race, _CC_RACE)
+        _accumulate_slot_info(day_slot_info, race)
         if _accumulate_calib(day_calib, race):
             if race.get("venue") == _BANEI_VENUE:
                 n_banei_scored += 1
@@ -73,7 +76,8 @@ def run(date: str | None = None) -> dict:
     _put(f"{date}/index.json", index, _CC_DAY_INDEX)
 
     days = _update_days(index)
-    _update_calibration(date, day_calib, n_scored, n_banei_scored)
+    _update_calibration(date, day_calib, n_scored, n_banei_scored,
+                        day_slot_info)
     n_signals = _append_forward_log(date, fetched)
     n_edges = _append_edge_log(date, fetched)
     n_xedges = _append_exotic_edge_log(date, fetched)
@@ -100,15 +104,18 @@ def recalc(date: str) -> dict:
     if not races:
         return {"date": date, "races": 0, "note": "no archived races"}
     day_calib = _empty_calib_set()
+    day_slot_info = _empty_slot_info()
     n_scored = 0
     n_banei_scored = 0
     for race in races:
+        _accumulate_slot_info(day_slot_info, race)
         if _accumulate_calib(day_calib, race):
             if race.get("venue") == _BANEI_VENUE:
                 n_banei_scored += 1
             else:
                 n_scored += 1
-    _update_calibration(date, day_calib, n_scored, n_banei_scored)
+    _update_calibration(date, day_calib, n_scored, n_banei_scored,
+                        day_slot_info)
     return {"date": date, "races": len(races), "calib_races": n_scored,
             "banei_races": n_banei_scored, "source": "s3"}
 
@@ -534,12 +541,109 @@ def _accumulate_place(acc: dict, race: dict, odds: list, masks: dict):
             a["payback"] += b["payback"]
 
 
+# スロット別の支持率の情報量（#203 / #53 の候補分析）。「どの時点のオッズが
+# 結果に最も近いか」を、勝ち馬に付いていた支持率の対数損失 −ln p で比べる。
+#
+# **同じレースの組で比べる。** 時点ごとに取れたレースだけで平均すると、
+# 高密度日に T-15 が欠ける（#183 / #202）ように時点ごとに母集団が変わり、
+# 差が「時点の差」か「レースの差」か分からなくなる。ここに並べた時点が全部
+# 揃ったレースだけを数える。並べる時点は早め・中盤・直前・確定の 4 つ。
+# 増やすほど揃うレースが減るので絞っている。
+#
+# 回収率・的中率は積まない。市場の正確さを測る記述統計で、仮説の判定ではない。
+SLOT_INFO_SLOTS = ("T-45", "T-15", "T-2", "F")
+
+
+def _empty_slot_info() -> dict:
+    return {"n": 0, "sum_logloss": {s: 0.0 for s in SLOT_INFO_SLOTS}}
+
+
+def _winner_support(odds: list, winner_idx: int) -> float | None:
+    """正規化した支持率（1/オッズ）のうち勝ち馬の分。求まらなければ None。"""
+    if winner_idx is None or winner_idx >= len(odds or []):
+        return None
+    inv = [(1.0 / float(o) if o else 0.0) for o in odds]
+    s = sum(inv)
+    if s <= 0 or inv[winner_idx] <= 0:
+        return None
+    return inv[winner_idx] / s
+
+
+def slot_logloss(race: dict) -> dict | None:
+    """SLOT_INFO_SLOTS の各時点での −ln(勝ち馬の支持率)。揃わなければ None。
+
+    同じ slot が 2 枚あれば後の 1 枚を使う。勝ち馬の支持率が 0（オッズ欠け）
+    の時点が 1 つでもあれば、そのレースは数えない（無限大を積まない）。
+    """
+    if not race.get("result") or not race.get("snapshots"):
+        return None
+    winner_num = next((r["num"] for r in race["result"] if r.get("pos") == 1),
+                      None)
+    if winner_num is None:
+        return None
+    winner_idx = next((i for i, h in enumerate(race.get("horses") or [])
+                       if h["num"] == winner_num), None)
+    by_slot = {}
+    for snap in race["snapshots"]:
+        if snap.get("slot") in SLOT_INFO_SLOTS:
+            by_slot[snap["slot"]] = snap
+    if any(s not in by_slot for s in SLOT_INFO_SLOTS):
+        return None
+    out = {}
+    for s in SLOT_INFO_SLOTS:
+        p = _winner_support(by_slot[s].get("odds"), winner_idx)
+        if p is None:
+            return None
+        out[s] = -math.log(p)
+    return out
+
+
+def _accumulate_slot_info(acc: dict, race: dict) -> bool:
+    """1 レース分の対数損失を acc に足す。ばんえいは較正と同じく除く。"""
+    if race.get("venue") == _BANEI_VENUE:
+        return False
+    ll = slot_logloss(race)
+    if ll is None:
+        return False
+    acc["n"] += 1
+    for s, v in ll.items():
+        acc["sum_logloss"][s] += v
+    return True
+
+
+def _finalize_slot_info(doc: dict) -> dict | None:
+    """by_date の slot_info を合算し、表示用の平均を作る。無ければ None。
+
+    この機能より前に焼いた日は slot_info を持たないので数えない。
+    since に「slot_info を持つ最初の日」を出し、期間を読めるようにする。
+    """
+    dates = sorted(d for d, e in doc["by_date"].items() if "slot_info" in e)
+    if not dates:
+        return None
+    n = 0
+    sums = {s: 0.0 for s in SLOT_INFO_SLOTS}
+    for d in dates:
+        e = doc["by_date"][d]["slot_info"]
+        n += int(e.get("n", 0))
+        for s in SLOT_INFO_SLOTS:
+            sums[s] += float((e.get("sum_logloss") or {}).get(s, 0.0))
+    return {
+        "slots": list(SLOT_INFO_SLOTS), "n": n,
+        "mean_logloss": {s: (round(sums[s] / n, 4) if n else None)
+                         for s in SLOT_INFO_SLOTS},
+        "since": dates[0],
+    }
+
+
 def _update_calibration(date: str, day_calib: dict, n_races: int,
-                        n_banei_races: int = 0):
+                        n_banei_races: int = 0,
+                        slot_info: dict | None = None):
     doc = _load_calibration()
     # 再焼きで同日を上書きしても二重計上しないよう、日別に置き換える
     doc["by_date"][date] = {"races": n_races, "banei_races": n_banei_races,
                             "sets": day_calib}
+    if slot_info is not None:
+        doc["by_date"][date]["slot_info"] = slot_info
     total = _empty_calib_set()
     for entry in doc["by_date"].values():
         sets = entry.get("sets") or {"total": entry.get("bins", _empty_bins())}
@@ -614,6 +718,12 @@ def _update_calibration(date: str, day_calib: dict, n_races: int,
         doc["banei"]["since"] = with_banei[0]
         doc["banei"]["n_races"] = sum(
             e.get("banei_races", 0) for e in doc["by_date"].values())
+    # スロット別の情報量（#203）。持つ日が無ければキーごと出さない
+    slot_info_total = _finalize_slot_info(doc)
+    if slot_info_total is not None:
+        doc["slot_info"] = slot_info_total
+    else:
+        doc.pop("slot_info", None)
     doc["surge_threshold"] = {"min_slot": SURGE_MIN_SLOT, "delta": SURGE_DELTA,
                               "late_window": LATE_WINDOW}
     doc["n_days"] = len(doc["by_date"])
