@@ -119,6 +119,16 @@
       <table id="table" hidden></table>
     </section>
 
+    <section id="slot-section" hidden style="margin-top:2.5rem">
+      <h2>どの時点のオッズが結果に近いか</h2>
+      <p class="sub">同じレースについて、時点ごとの支持率で勝ち馬に付いていた確率 p を見て、
+        その<strong>対数損失 −ln p</strong> を平均する。小さいほど、その時点の市場が結果に近かった。
+        比べる時点が全部取れたレースだけを数えるので、どの時点も母数は同じ。
+        <strong>F</strong> は発走直後に取った確定オッズ。</p>
+      <table id="slot-table"></table>
+      <p class="meta" id="slot-note"></p>
+    </section>
+
     <p class="meta" id="meta"></p>
 
     <footer>
@@ -508,6 +518,44 @@
         + (since ? `この内訳は ${since.slice(0,4)}-${since.slice(4,6)}-${since.slice(6)} 以降の集計。` : "");
     }
 
+    // スロット別の情報量（#203）。率（回収・勝率）は出さない
+    function buildSlotInfo(si) {
+      if (!si || !si.n || !Array.isArray(si.slots)) return;
+      const ll = si.mean_logloss || {};
+      const slots = si.slots.filter(s => ll[s] != null);
+      if (!slots.length) return;
+      const ref = ll["F"];
+      const table = document.getElementById("slot-table");
+      const head = document.createElement("thead");
+      const hr = document.createElement("tr");
+      ["時点", "平均対数損失", "F との差"].forEach(h => {
+        const th = document.createElement("th"); th.textContent = h; hr.appendChild(th);
+      });
+      head.appendChild(hr);
+      const body = document.createElement("tbody");
+      for (const s of slots) {
+        const v = ll[s];
+        const diff = ref != null ? v - ref : null;
+        const tr = document.createElement("tr");
+        const cells = [
+          [s === "F" ? "F（確定）" : s.replace("T-", "発走 ") + " 分前", ""],
+          [v.toFixed(4), "num"],
+          [diff == null || s === "F" ? "—" : `${diff>=0?"+":""}${diff.toFixed(4)}`, "num"],
+        ];
+        for (const [txt, cls] of cells) {
+          const td = document.createElement("td");
+          td.textContent = txt; if (cls) td.className = cls; tr.appendChild(td);
+        }
+        body.appendChild(tr);
+      }
+      table.append(head, body);
+      const since = si.since ? `${si.since.slice(0,4)}-${si.since.slice(4,6)}-${si.since.slice(6)} 以降` : "";
+      document.getElementById("slot-note").textContent =
+        `n = ${si.n} レース（${since}・ばんえい除く）。差が正なら確定より結果から遠い。`
+        + (si.n < 300 ? "レース数が少なく、差は偶然の揺れの範囲かもしれない。" : "");
+      document.getElementById("slot-section").hidden = false;
+    }
+
     function buildTable(bins) {
       const table = document.getElementById("table");
       table.hidden = false;
@@ -548,6 +596,7 @@
         if (doc.by_surge) buildSurge(doc.by_surge, doc.surge_threshold);
         buildAxes(doc);
         render(doc);
+        buildSlotInfo(doc.slot_info);
       } catch (e) {
         document.getElementById("status").textContent = "較正データを読み込めませんでした。";
       }
