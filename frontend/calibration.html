@@ -119,6 +119,16 @@
       <table id="table" hidden></table>
     </section>
 
+    <section id="banei-section" hidden style="margin-top:2.5rem">
+      <h2>ばんえい（帯広）の較正</h2>
+      <p class="sub">帯広のばんえい競走は、そりを引いて 2 つの山を越える種目で、平地の競走と
+        勝負の決まり方が違う。そのため上の図には混ぜず、別に集計している。読み方は上の図と同じで、
+        点が対角線より<strong>上なら大衆が過小評価</strong>、下なら過大評価。</p>
+      <div class="chart-wrap"><div id="banei-chart"></div></div>
+      <table id="banei-table"></table>
+      <p class="meta" id="banei-note"></p>
+    </section>
+
     <section id="slot-section" hidden style="margin-top:2.5rem">
       <h2>どの時点のオッズが結果に近いか</h2>
       <p class="sub">同じレースについて、時点ごとの支持率で勝ち馬に付いていた確率 p を見て、
@@ -170,12 +180,25 @@
 
     function redrawCharts() {
       if (!LOADED) return;
-      for (const id of ["surge-chart", "chart"]) {
+      for (const id of ["surge-chart", "chart", "banei-chart"]) {
         const el = document.getElementById(id);
         if (el) el.replaceChildren();
       }
       if (LOADED.by_surge) drawSurgeChart(LOADED.by_surge);
-      drawCalibChart(LOADED);
+      drawCalibChart(calibBins(LOADED.total), "chart", "支持率と実勝率の較正散布図");
+      const banei = baneiBins(LOADED);
+      if (banei) drawCalibChart(banei, "banei-chart", "ばんえいの支持率と実勝率の較正散布図");
+    }
+
+    // 較正の図と表に載せられる帯（頭数があり、平均支持率が出ている帯）
+    function calibBins(bins) {
+      return (bins || []).filter(b => b.n > 0 && b.mean_support != null && b.win_rate != null);
+    }
+
+    // ばんえい（#109）。平地とは別集計の banei.total だけを使う。無ければ null
+    function baneiBins(doc) {
+      const bins = calibBins(doc && doc.banei && doc.banei.total);
+      return bins.length ? bins : null;
     }
 
     function render(doc) {
@@ -187,23 +210,23 @@
       document.getElementById("status").hidden = true;
       // 主役は急変の対比。凡例は急変チャートのもの
       if (doc.by_surge) document.getElementById("legend").hidden = false;
-      drawCalibChart(doc);
-      buildTable(bins);
+      drawCalibChart(bins, "chart", "支持率と実勝率の較正散布図");
+      buildTable(bins, document.getElementById("table"), false);
       const m = document.getElementById("meta");
       m.textContent = `集計期間: ${doc.n_days || 0} 日 / ${doc.n_races || 0} レース。`
         + "標本が増えるほど各点の位置は安定する。";
     }
 
-    function drawCalibChart(doc) {
-      const bins = (doc.total || []).filter(b => b.n > 0 && b.mean_support != null);
-      if (!bins.length) return;
+    // bins の較正散布図を targetId の要素へ描く（平地とばんえいで共用）
+    function drawCalibChart(bins, targetId, ariaLabel) {
+      if (!bins || !bins.length) return;
 
       const svgNS = "http://www.w3.org/2000/svg";
       const svg = document.createElementNS(svgNS, "svg");
       const W = SIZE + PAD * 2, H = SIZE + PAD * 2;
       svg.setAttribute("width", W); svg.setAttribute("height", H);
       svg.setAttribute("role", "img");
-      svg.setAttribute("aria-label", "支持率と実勝率の較正散布図");
+      svg.setAttribute("aria-label", ariaLabel);
       const x = v => PAD + v * SIZE;
       const y = v => PAD + SIZE - v * SIZE;
 
@@ -257,7 +280,8 @@
         c.setAttribute("cx", xn(b.mean_support)); c.setAttribute("cy", yn(b.win_rate));
         c.setAttribute("r", 5 + 7 * Math.sqrt(b.n / maxN));
         c.setAttribute("fill", diff >= 0 ? cssVar("--accent") : cssVar("--hot"));
-        c.setAttribute("fill-opacity", "0.85");
+        // 標本が薄い帯は淡く。数字を過信させない
+        c.setAttribute("fill-opacity", b.n < MIN_N ? "0.35" : "0.85");
         c.setAttribute("stroke", cssVar("--surface-1")); c.setAttribute("stroke-width", "2");
         c.setAttribute("tabindex", "0");
         const label = `${Math.round(b.lo*100)}–${Math.round(b.hi*100)}% 帯`;
@@ -266,7 +290,8 @@
           const v = document.createElement("div"); v.className = "v";
           v.textContent = `予想 ${(b.mean_support*100).toFixed(1)}% → 実 ${(b.win_rate*100).toFixed(1)}%`;
           const d = document.createElement("div");
-          d.textContent = `${label} / n=${b.n} / 差 ${diff>=0?"+":""}${(diff*100).toFixed(1)}pt`;
+          d.textContent = `${label} / n=${b.n} / 差 ${diff>=0?"+":""}${(diff*100).toFixed(1)}pt`
+            + (b.n < MIN_N ? "（標本が少ない）" : "");
           tooltip.append(v, d);
           tooltip.style.opacity = "1";
           const px = ev.clientX ?? c.getBoundingClientRect().x;
@@ -294,7 +319,7 @@
       yl.setAttribute("fill", cssVar("--text-primary")); yl.textContent = "実際の勝率";
       svg.appendChild(yl);
 
-      document.getElementById("chart").appendChild(svg);
+      document.getElementById(targetId).appendChild(svg);
     }
 
     // 標本が少ない帯は誤差が大きい。読み手が「差がある」と誤読しないよう、
@@ -556,8 +581,8 @@
       document.getElementById("slot-section").hidden = false;
     }
 
-    function buildTable(bins) {
-      const table = document.getElementById("table");
+    // 較正の表。markThin なら頭数 MIN_N 未満の帯に ※ を付ける（ばんえい用）
+    function buildTable(bins, table, markThin) {
       table.hidden = false;
       const head = document.createElement("thead");
       const hr = document.createElement("tr");
@@ -570,7 +595,8 @@
         const diff = b.win_rate - b.mean_support;
         const tr = document.createElement("tr");
         const cells = [
-          [`${Math.round(b.lo*100)}–${Math.round(b.hi*100)}%`, ""],
+          [`${Math.round(b.lo*100)}–${Math.round(b.hi*100)}%`
+            + (markThin && b.n < MIN_N ? " ※" : ""), ""],
           [String(b.n), "num"],
           [`${(b.mean_support*100).toFixed(1)}%`, "num"],
           [`${(b.win_rate*100).toFixed(1)}%`, "num"],
@@ -585,6 +611,22 @@
       table.append(head, body);
     }
 
+    // ばんえいの較正（#109）。回収率は出さない（平地の較正の表と揃える・#173 は未決）
+    function buildBanei(doc) {
+      const bins = baneiBins(doc);
+      if (!bins) return;
+      drawCalibChart(bins, "banei-chart", "ばんえいの支持率と実勝率の較正散布図");
+      buildTable(bins, document.getElementById("banei-table"), true);
+      const b = doc.banei;
+      const n = bins.reduce((a, x) => a + x.n, 0);
+      const since = b.since ? `${b.since.slice(0,4)}-${b.since.slice(4,6)}-${b.since.slice(6)} 以降・` : "";
+      const races = b.n_races != null ? `${b.n_races} レース / ` : "";
+      document.getElementById("banei-note").textContent =
+        `集計: ${since}${races}${n} 頭。帯広 1 場だけなので平地より標本が薄い。`
+        + (bins.some(x => x.n < MIN_N) ? `※ = 頭数 ${MIN_N} 未満で誤差が大きい帯。` : "");
+      document.getElementById("banei-section").hidden = false;
+    }
+
     (async () => {
       try {
         const res = await fetch("data/calibration.json?v=" + Date.now());
@@ -596,6 +638,7 @@
         if (doc.by_surge) buildSurge(doc.by_surge, doc.surge_threshold);
         buildAxes(doc);
         render(doc);
+        buildBanei(doc);
         buildSlotInfo(doc.slot_info);
       } catch (e) {
         document.getElementById("status").textContent = "較正データを読み込めませんでした。";
