@@ -131,6 +131,7 @@
               font-size: 0.75rem; color: var(--text-secondary); }
     .legend-bar { width: 140px; height: 10px; border-radius: 5px; }
 
+    #wide-section { margin-top: 2rem; }
     details { margin-top: 1.2rem; }
     summary { cursor: pointer; color: var(--text-secondary); font-size: 0.85rem; }
     table { border-collapse: collapse; font-size: 0.78rem; margin-top: 0.6rem; }
@@ -180,6 +181,12 @@
       </span>
     </div>
 
+    <section id="wide-section" hidden>
+      <p class="chart-title">ワイドの支持（締切 10 分前以内の 1 回）</p>
+      <p class="chart-sub" id="wide-sub"></p>
+      <div class="chart-scroll"><div id="wide-chart"></div></div>
+    </section>
+
     <details>
       <summary>データ表で見る（最終スナップショットのオッズ）</summary>
       <div class="chart-scroll"><table id="data-table"></table></div>
@@ -189,6 +196,55 @@
     </footer>
   </main>
   <div id="tooltip" role="status"></div>
+
+  <script id="wide-lib">
+    // ワイドの行列を組む（#211）。DOM に触らない純粋な計算だけを置き、
+    // ingest/tests/test_race_wide.py が node でこのブロックだけを動かす。
+    //
+    // 入力は races/{id}.json の exotic.wide（{"a-b": オッズ}）。fetch が締切
+    // 10 分前以内に 1 回だけ取り、範囲の下限を記録している（#163）。
+    // 支持の割合 = 1/オッズ を取れた全組で正規化したもの。単勝の支持率と
+    // 同じ考え方で、控除率は正規化で消える（ingest/exotic.py の market_from_odds）。
+    // 取れていない組は分母に入らない。
+    function wideMatrix(race) {
+      const table = race && race.exotic && race.exotic.wide;
+      if (!table || typeof table !== "object") return null;
+      const listed = (race.horses || []).map(h => h && h.num)
+        .filter(n => Number.isInteger(n) && n > 0);
+      const known = new Set(listed);
+      const pairs = [];
+      const seen = new Set();
+      for (const [k, v] of Object.entries(table)) {
+        const m = /^(\d+)-(\d+)$/.exec(k);
+        const odds = Number(v);
+        if (!m || !(odds > 0) || !Number.isFinite(odds)) continue;
+        let a = Number(m[1]), b = Number(m[2]);
+        if (a === b) continue;
+        if (a > b) [a, b] = [b, a];
+        // 出走表に無い馬番の組は描く場所が無いので落とす
+        if (known.size && (!known.has(a) || !known.has(b))) continue;
+        // "2-1" と "1-2" が両方あれば先を採る（分母に二重に入れない）
+        if (seen.has(`${a}-${b}`)) continue;
+        seen.add(`${a}-${b}`);
+        pairs.push([a, b, odds]);
+      }
+      if (!pairs.length) return null;
+      const nums = known.size
+        ? [...known].sort((x, y) => x - y)
+        : [...new Set(pairs.flatMap(p => [p[0], p[1]]))].sort((x, y) => x - y);
+      const total = pairs.reduce((s, p) => s + 1 / p[2], 0);
+      const cells = {};
+      let maxShare = 0;
+      for (const [a, b, odds] of pairs) {
+        const key = `${a}-${b}`;
+        const share = (1 / odds) / total;
+        cells[key] = { odds, share };
+        if (share > maxShare) maxShare = share;
+      }
+      const n = Object.keys(cells).length;
+      return { nums, cells, n, expected: nums.length * (nums.length - 1) / 2, maxShare };
+    }
+  </script>
 
   <script>
 
@@ -432,6 +488,115 @@
         tbody.appendChild(tr);
       });
       table.append(thead, tbody);
+
+      // ワイドの節が壊れても単勝のヒートマップは残す（失敗は節を隠すだけ）
+      try {
+        renderWide(race);
+      } catch (e) {
+        document.getElementById("wide-section").hidden = true;
+      }
+    }
+
+    // ワイドの行列を描く（#211）。縦横 = 馬番、上三角 = その 2 頭のワイド。
+    // 単勝のヒートマップと同じ青の濃淡で、色 = 支持の割合（最大で正規化）。
+    function renderWide(race) {
+      const wm = wideMatrix(race);
+      if (!wm) return;
+      const WC = 36, WG = 2, WL = 34, WT = 24;
+      const k = wm.nums.length;
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      // 上三角だけなので、行は最後の馬を、列は最初の馬を持たない
+      svg.setAttribute("width", WL + (k - 1) * (WC + WG));
+      svg.setAttribute("height", WT + (k - 1) * (WC + WG));
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "2 頭の組ごとのワイドの支持の行列");
+
+      const label = (x, y, text, anchor) => {
+        const t = document.createElementNS(svgNS, "text");
+        t.setAttribute("x", x);
+        t.setAttribute("y", y);
+        t.setAttribute("text-anchor", anchor);
+        t.setAttribute("font-size", "11");
+        t.setAttribute("fill", "var(--text-secondary)");
+        t.textContent = text;
+        svg.appendChild(t);
+      };
+      wm.nums.forEach((num, i) => {
+        if (i > 0) label(WL + (i - 1) * (WC + WG) + WC / 2, WT - 8, String(num), "middle");
+        if (i < k - 1) label(WL - 8, WT + i * (WC + WG) + WC / 2 + 4, String(num), "end");
+      });
+
+      const tooltip = document.getElementById("tooltip");
+      const nameOf = new Map((race.horses || []).map(h => [h.num, h.name]));
+      for (let i = 0; i < k; i++) {
+        for (let j = i + 1; j < k; j++) {
+          const a = wm.nums[i], b = wm.nums[j];
+          const cell = wm.cells[`${a}-${b}`];
+          const x = WL + (j - 1) * (WC + WG), y = WT + i * (WC + WG);
+          const rect = document.createElementNS(svgNS, "rect");
+          rect.setAttribute("x", x);
+          rect.setAttribute("y", y);
+          rect.setAttribute("width", WC);
+          rect.setAttribute("height", WC);
+          rect.setAttribute("rx", 3);
+          if (!cell) {
+            // オッズが無い組（未発売・取消・取りこぼし）。色を付けず枠だけ
+            rect.setAttribute("fill", "none");
+            rect.setAttribute("stroke", "var(--border)");
+            rect.setAttribute("stroke-dasharray", "3 2");
+            svg.appendChild(rect);
+            continue;
+          }
+          const t = cell.share / (wm.maxShare || 1);
+          rect.setAttribute("fill", rampColor(t));
+          rect.setAttribute("tabindex", "0");
+          svg.appendChild(rect);
+          const tx = document.createElementNS(svgNS, "text");
+          tx.setAttribute("x", x + WC / 2);
+          tx.setAttribute("y", y + WC / 2 + 3.5);
+          tx.setAttribute("text-anchor", "middle");
+          tx.setAttribute("font-size", "10");
+          tx.setAttribute("pointer-events", "none");
+          tx.setAttribute("fill", isDark(t) ? "#ffffff" : "#0b0c0f");
+          tx.textContent = cell.odds >= 100 ? cell.odds.toFixed(0) : cell.odds.toFixed(1);
+          svg.appendChild(tx);
+
+          const show = ev => {
+            rect.setAttribute("stroke", isDark(t) ? "#ffffff" : "#0b0b0b");
+            rect.setAttribute("stroke-width", "1.5");
+            tooltip.replaceChildren();
+            const v = document.createElement("div");
+            v.className = "val";
+            v.textContent = `${cell.odds.toFixed(1)} 倍〜`;
+            const l = document.createElement("div");
+            l.className = "lbl";
+            l.textContent = `${a} ${nameOf.get(a) ?? ""} × ${b} ${nameOf.get(b) ?? ""}` +
+              ` / 支持の割合 ${(cell.share * 100).toFixed(1)}%`;
+            tooltip.append(v, l);
+            tooltip.style.opacity = "1";
+            const px = ev.clientX ?? rect.getBoundingClientRect().x;
+            const py = ev.clientY ?? rect.getBoundingClientRect().y;
+            tooltip.style.left = Math.min(px + 14, innerWidth - 240) + "px";
+            tooltip.style.top = (py + 14) + "px";
+          };
+          const hide = () => {
+            rect.removeAttribute("stroke");
+            tooltip.style.opacity = "0";
+          };
+          rect.addEventListener("pointermove", show);
+          rect.addEventListener("pointerleave", hide);
+          rect.addEventListener("focus", show);
+          rect.addEventListener("blur", hide);
+        }
+      }
+
+      document.getElementById("wide-chart").appendChild(svg);
+      document.getElementById("wide-sub").textContent =
+        `縦横=馬番。マスの数字はワイドのオッズ（範囲の下限）、色が濃いほど支持の割合` +
+        `（1/オッズ を取れた全組で正規化）が高い。取れた組 ${wm.n} / ${wm.expected}` +
+        `（${wm.nums.length} 頭）。点線のマスはオッズが無い組。`;
+      document.getElementById("wide-section").hidden = false;
     }
 
     main().catch(e => {
