@@ -325,6 +325,80 @@ def exotic_progress(sess, bucket):
     return out
 
 
+def path_info_progress(sess, bucket):
+    """経路の情報（#207）の判定材料が基準に達したかを数える。
+
+    **到達したかを言うだけで、判定はしない。** 判定は 1 回きりで取り消せない
+    ので人間が手元で打つ（`python -m ingest.tools.judge_path_info`）。
+
+    **勝利数も率も出さない。** 出すのは `judge_path_info.readiness` と同じ
+    頭数と期待勝利数（確定支持率の和）だけで、どちらも結果を含まない。
+
+    **数え方と基準は judge_path_info の関数をそのまま使う。** ここで書き
+    写すと、片方を直したときに「達したのに言わない」が起きる（exotic と同じ）。
+    読むのは START_DATE 以降のキーだけ（それより前の本体は読まない）。
+    """
+    from . import judge_path_info as J
+
+    keys = [k for k in _list_keys(sess, bucket, "races/")
+            if k.endswith(".json") and k[len("races/"):][:8] >= J.START_DATE]
+    acc = J._empty()
+
+    def _one(key):
+        try:
+            return _get_json(sess, bucket, key)
+        except Exception:
+            return None
+
+    races = 0
+    with futures.ThreadPoolExecutor(max_workers=16) as ex:
+        for d in ex.map(_one, keys):
+            if not d:
+                continue
+            rows = J.horse_rows(d)
+            if rows:
+                races += 1
+            J.accumulate(acc, rows)
+
+    out = J.readiness(acc)
+    # **判定済みなら「判定できる」と言わない（#171）。** 中身は読まない
+    judged = J.JUDGMENT_KEY in set(
+        _list_keys(sess, bucket, J.JUDGMENT_KEY.rsplit("/", 1)[0] + "/"))
+    out["judged"] = judged
+    out["ready"] = bool(out["ready"]) and not judged
+    out["start_date"] = J.START_DATE
+    out["races"] = races
+    return out
+
+
+def _path_info_lines(p):
+    """「経路の情報の判定待ち（#207）」の節。頭数と期待勝利数だけ。"""
+    if not p:
+        return []
+    L = ["", "### 経路の情報の判定待ち（#207）", "",
+         f"- 材料: {p['start_date']} 以降の {p.get('races', 0)}R",
+         "", "| 群 | n | 必要 | 期待勝利数 | 必要 | 残り n |",
+         "|---|---|---|---|---|---|"]
+    for g, label in (("up", "上げ"), ("down", "下げ")):
+        v = p.get(g) or {}
+        L.append(f"| {label} | {v.get('n', 0)} | {v.get('required_n')} | "
+                 f"{v.get('expected_wins', 0)} | {v.get('required_expected_wins')} | "
+                 f"{v.get('remaining_n')} |")
+    bands = p.get("comparable_bands") or []
+    L += ["", "- 比べられる帯（両群とも基準の頭数以上）: "
+          + (", ".join(bands) if bands else "まだ無い"), ""]
+    # **到達したと言うだけ。判定はしない**（1 回きりで取り消せない）
+    if p.get("judged"):
+        L.append("*判定済み（`judgments/path_info/`）*")
+    elif p.get("ready"):
+        L.append("**基準に達した。判定できる。**"
+                 "（`python -m ingest.tools.judge_path_info`）")
+    else:
+        L.append("*まだ基準に達していない*")
+    L += ["", "*勝利数・率は出さない（判定前に結果を見せない・`--check` と同じ作法）*"]
+    return L
+
+
 def slot_health(sess, bucket, date):
     """勝負どころのスロット取得率（T-45 / T-15）と、較正に入らなかった
     レース（#186）。
@@ -772,6 +846,7 @@ def collect():
         "forward": forward_progress(sess, bucket),
         "slots": slot_health(sess, bucket, prev),
         "exotic": exotic_progress(sess, bucket),
+        "path_info": path_info_progress(sess, bucket),
     }
 
 
@@ -912,6 +987,7 @@ def render(o, prev=None):
                  if ready else "*まだ基準に達していない*"
                  if len(judged) < len(ex) else "*判定待ちは無い*")
         L += ["", "*率は出さない（判定前に結果を見せない・`--check` と同じ作法）*"]
+    L += _path_info_lines(o.get("path_info"))  # #213 より前の --prev JSON には無い
     return "\n".join(L)
 
 

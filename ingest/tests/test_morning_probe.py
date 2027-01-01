@@ -402,6 +402,7 @@ def test_collect_reads_calibration_once():
         "lambda_metrics": lambda s: {}, "event_rules": lambda s: {},
         "today_container": lambda s, d: {}, "forward_progress": lambda s, b: {},
         "slot_health": lambda s, b, d: {}, "exotic_progress": lambda s, b: {},
+        "path_info_progress": lambda s, b: {},
         "_get_json": _get,
     }
     orig = {k: getattr(mp, k) for k in stubs}
@@ -1288,3 +1289,111 @@ def test_render_result_sync_absent_in_old_prev():
     """#199 より前の --prev JSON（result_sync が無い）でも落ちず、行を出さない。"""
     md = render(_obs_sync(None), prev=_obs_sync(None))
     assert _sync_line(md) == []
+
+
+# --- 経路の情報（#207）の判定待ち（#213） --------------------------------------
+
+def _pi_race(race_id, t45, final, winner=1):
+    return {
+        "race_id": race_id, "venue": "盛岡",
+        "horses": [{"num": i + 1} for i in range(len(t45))],
+        "snapshots": [{"time": "12:00", "slot": "T-45", "odds": t45},
+                      {"time": "12:44", "slot": "F", "odds": final}],
+        "result": [{"pos": 1, "num": winner}],
+    }
+
+
+def _run_path_info(docs, judged=False):
+    import ingest.tools.morning_probe as mp
+    from ingest.tools import judge_path_info as J
+    reads = []
+
+    def _keys(sess, bucket, prefix):
+        if prefix.startswith("judgments/"):
+            return [J.JUDGMENT_KEY] if judged else []
+        assert prefix == "races/"
+        return list(docs)
+
+    def _get(sess, bucket, key):
+        reads.append(key)
+        return docs[key]
+
+    orig = mp._list_keys, mp._get_json
+    try:
+        mp._list_keys, mp._get_json = _keys, _get
+        out = mp.path_info_progress(object(), "b")
+    finally:
+        mp._list_keys, mp._get_json = orig
+    return out, reads
+
+
+def test_path_info_counts_with_judge_functions_and_skips_old_keys():
+    """数え方は judge_path_info と同じ。START_DATE 前の本体は読まない。"""
+    from ingest.tools import judge_path_info as J
+    docs = {
+        "races/20261231-mo-01.json": _pi_race("20261231-mo-01", [2.0, 2.0], [1.5, 3.0]),
+        "races/20270101-mo-01.json": _pi_race("20270101-mo-01", [2.0, 2.0], [1.5, 3.0]),
+        "races/20270101-mo-02.json": _pi_race("20270101-mo-02", [2.0, 2.0], [2.0, 2.0]),
+    }
+    out, reads = _run_path_info(docs)
+    assert "races/20261231-mo-01.json" not in reads
+    assert out["up"]["n"] == 1 and out["down"]["n"] == 1
+    assert out["races"] == 1                       # 間の群しかないレースは数えない
+    assert out["up"]["required_n"] == J.MIN_N
+    assert out["up"]["required_expected_wins"] == J.MIN_EXPECTED_WINS
+    assert out["start_date"] == J.START_DATE
+    assert out["ready"] is False and out["judged"] is False
+    # 判定ツールの --check と同じ量（readiness）になっている
+    acc = J._empty()
+    for k, d in docs.items():
+        J.accumulate(acc, J.horse_rows(d))
+    ref = J.readiness(acc)
+    for g in J.GROUPS:
+        assert out[g] == ref[g]
+
+
+def test_path_info_never_exposes_wins_or_rates():
+    """勝利数・率は出さない（判定前に結果を見せない）。"""
+    import json as _json
+    docs = {f"races/20270101-mo-{i:02d}.json":
+            _pi_race(f"20270101-mo-{i:02d}", [2.0, 2.0], [1.5, 3.0], winner=1)
+            for i in range(1, 6)}
+    out, _ = _run_path_info(docs)
+    text = _json.dumps(out).replace("expected_wins", "")
+    assert "wins" not in text and "rate" not in text and "resid" not in text
+    md = render(_obs(path_info=out))
+    sec = md.split("### 経路の情報の判定待ち（#207）")[1]
+    for word in ("勝率", "回収", "的中", "残差", "%"):
+        assert word not in sec.replace("勝利数・率は出さない", "")
+
+
+def test_path_info_judged_is_not_ready():
+    """判定済みなら「判定できる」と言わない（#171）。中身は読まない。"""
+    from ingest.tools import judge_path_info as J
+    out, reads = _run_path_info({}, judged=True)
+    assert out["judged"] is True and out["ready"] is False
+    assert J.JUDGMENT_KEY not in reads
+    md = render(_obs(path_info=out))
+    assert "判定できる" not in md and "判定済み" in md
+
+
+def test_path_info_ready_says_so_but_does_not_judge():
+    out = {"start_date": "20270101", "races": 900, "judged": False, "ready": True,
+           "comparable_bands": ["0.10-0.15"],
+           "up": {"n": 5000, "required_n": 5000, "expected_wins": 400.0,
+                  "required_expected_wins": 400.0, "remaining_n": 0, "ready": True},
+           "down": {"n": 5001, "required_n": 5000, "expected_wins": 401.0,
+                    "required_expected_wins": 400.0, "remaining_n": 0, "ready": True}}
+    md = render(_obs(path_info=out))
+    assert "判定できる" in md
+    assert "judge_path_info" in md
+    for word in ("効果あり", "効果なし", "情報がある", "検出されない"):
+        assert word not in md
+
+
+def test_path_info_not_ready_and_missing_in_prev():
+    out, _ = _run_path_info({})
+    md = render(_obs(path_info=out))
+    assert "まだ基準に達していない" in md and "まだ無い" in md
+    # #213 より前の JSON（path_info が無い）でも崩れない
+    assert "経路の情報" not in render(_obs())
