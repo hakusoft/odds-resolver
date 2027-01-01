@@ -45,6 +45,7 @@ class El {
 }
 const byId = {};
 const HIDDEN_AT_START = new Set(["axes-section", "slot-section", "banei-section",
+                                 "place-section",
                                  "legend", "table"]);
 globalThis.document = {
   documentElement: { dataset: {} },
@@ -74,6 +75,9 @@ setTimeout(() => {
     banei_circles: circles("banei-chart"),
     banei_note: document.getElementById("banei-note").textContent,
     table_rows: rows("table"),
+    place_hidden: document.getElementById("place-section").hidden,
+    place_rows: rows("place-table"),
+    place_note: document.getElementById("place-note").textContent,
     chart_circles: circles("chart"),
   }));
 }, 50);
@@ -174,3 +178,71 @@ def test_flat_table_unchanged_and_not_mixed_with_banei():
     # 平地の表には ※ を付けない（従来どおり）
     assert not any(r[0].endswith("※") for r in body)
     assert len(out["chart_circles"]) == 7
+
+
+def _place_bins(rows):
+    """(n, mean_support, place_rate) の並びを _finalize_place と同じ形にする。"""
+    edges = [0.0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 1.0]
+    out = []
+    for i, (n, ms, pr) in enumerate(rows):
+        out.append({"lo": edges[i], "hi": edges[i + 1], "n": n,
+                    "mean_support": ms if n else None,
+                    "place_rate": pr if n else None,
+                    "payback": 0.777 if n else None,
+                    "hits": round((pr or 0) * n)})
+    return out
+
+
+PLACE = _place_bins([(700, 0.026, 0.081), (180, 0.072, 0.2333), (350, 0.123, 0.36),
+                     (560, 0.172, 0.4821), (1200, 0.251, 0.6125), (2000, 0.391, 0.795),
+                     (15, 0.61, 0.9333)])
+
+
+def test_place_section_shows_bins_with_n():
+    out = _run(_doc(place={"total": PLACE, "surged": PLACE, "calm": PLACE,
+                           "since": "20260802"}))
+    assert out["place_hidden"] is False
+    body = out["place_rows"][1:]
+    assert [r[1] for r in body] == ["700", "180", "350", "560", "1200", "2000", "15"]
+    # 予想勝率（単勝の平均支持率）と 3 着内率
+    assert body[0][2:] == ["2.6%", "8.1%"]
+    assert body[4][2:] == ["25.1%", "61.3%"]
+    assert "2026-08-02 以降" in out["place_note"]
+    assert "5005 頭" in out["place_note"]
+
+
+def test_place_section_has_no_payback_and_no_diff():
+    """回収率は出さない（#173 は未決）。3 着内率と単勝支持率の差も出さない。"""
+    out = _run(_doc(place={"total": PLACE, "since": "20260802"}))
+    header = out["place_rows"][0]
+    assert header == ["支持率帯", "頭数", "予想勝率", "3着内率"]
+    cells = " ".join(c for r in out["place_rows"] for c in r)
+    assert "77" not in cells and "回収" not in cells and "pt" not in cells
+    assert "回収" not in out["place_note"]
+
+
+def test_place_thin_bins_are_marked():
+    out = _run(_doc(place={"total": PLACE, "since": "20260802"}))
+    marked = [r[0] for r in out["place_rows"][1:] if r[0].endswith("※")]
+    assert marked == ["50–100% ※"]
+    assert "※ = 頭数 20 未満" in out["place_note"]
+
+
+@pytest.mark.parametrize("place", [
+    None,
+    {"total": _place_bins([(0, None, None)] * 7), "since": None},
+    {"since": "20260802"},
+])
+def test_place_section_hidden_without_data(place):
+    doc = _doc() if place is None else _doc(place=place)
+    out = _run(doc)
+    assert out["place_hidden"] is True
+    assert out["place_rows"] == []
+
+
+def test_flat_table_not_mixed_with_place():
+    """平地の較正の表は total だけで描き、複勝の数字を混ぜない。"""
+    out = _run(_doc(place={"total": PLACE, "since": "20260802"}))
+    body = out["table_rows"][1:]
+    assert [r[1] for r in body] == ["800", "190", "380", "610", "1350", "2230", "1120"]
+    assert body[0][3] == "2.0%"
