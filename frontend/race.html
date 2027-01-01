@@ -132,6 +132,9 @@
     .legend-bar { width: 140px; height: 10px; border-radius: 5px; }
 
     #wide-section { margin-top: 2rem; }
+    #place-section { margin-top: 2rem; }
+    .place-key { display: inline-block; width: 12px; height: 10px; border-radius: 2px;
+                 vertical-align: middle; margin: 0 0.25rem 0 0.6rem; }
     details { margin-top: 1.2rem; }
     summary { cursor: pointer; color: var(--text-secondary); font-size: 0.85rem; }
     table { border-collapse: collapse; font-size: 0.78rem; margin-top: 0.6rem; }
@@ -181,6 +184,16 @@
       </span>
     </div>
 
+    <section id="place-section" hidden>
+      <p class="chart-title">単勝と複勝の支持（同じ時点）</p>
+      <p class="chart-sub" id="place-sub"></p>
+      <div class="chart-scroll"><div id="place-chart"></div></div>
+      <div class="legend">
+        <span class="place-key" id="place-key-win"></span><span>単勝の支持率</span>
+        <span class="place-key" id="place-key-place"></span><span>複勝の支持</span>
+      </div>
+    </section>
+
     <section id="wide-section" hidden>
       <p class="chart-title">ワイドの支持（締切 10 分前以内の 1 回）</p>
       <p class="chart-sub" id="wide-sub"></p>
@@ -196,6 +209,54 @@
     </footer>
   </main>
   <div id="tooltip" role="status"></div>
+
+  <script id="place-lib">
+    // 単勝と複勝の支持を同じ時点で並べる（#217）。DOM に触らない純粋な計算だけを置き、
+    // ingest/tests/test_race_place.py が node でこのブロックだけを動かす。
+    //
+    // 入力は races/{id}.json の snapshots。複勝は #89 以降のスナップショットに
+    // place（馬順の {lo, hi} 配列・範囲）として載る。複勝を持つ最後のスナップショットを
+    // 1 つ選び、その同じスナップショットの単勝と並べる（別の時刻の単勝と組まない）。
+    // 単勝の支持率 = 1/オッズ の正規化（ヒートマップと同じ）。
+    // 複勝の支持 = 1/範囲の下限 を、複勝が取れた馬で正規化したもの。
+    // 複勝は 3 着以内なので単勝より平らに分かれるのが構造上自然で、差は歪みを意味しない。
+    function placeCompare(race) {
+      const snaps = (race && Array.isArray(race.snapshots)) ? race.snapshots : [];
+      const horses = (race && Array.isArray(race.horses)) ? race.horses : [];
+      const okLo = p => p && Number.isFinite(Number(p.lo)) && Number(p.lo) > 0;
+      let snap = null;
+      for (let i = snaps.length - 1; i >= 0; i--) {
+        const s = snaps[i];
+        if (s && Array.isArray(s.place) && s.place.some(okLo)) { snap = s; break; }
+      }
+      if (!snap || !horses.length) return null;
+      const odds = Array.isArray(snap.odds) ? snap.odds : [];
+      const winInv = horses.map((_, j) => {
+        const o = Number(odds[j]);
+        return o > 0 && Number.isFinite(o) ? 1 / o : 0;
+      });
+      const placeInv = horses.map((_, j) => okLo(snap.place[j]) ? 1 / Number(snap.place[j].lo) : 0);
+      const winSum = winInv.reduce((a, b) => a + b, 0);
+      const placeSum = placeInv.reduce((a, b) => a + b, 0);
+      let maxShare = 0;
+      const rows = horses.map((h, j) => {
+        const p = snap.place[j];
+        const winShare = winSum > 0 && winInv[j] > 0 ? winInv[j] / winSum : null;
+        const placeShare = placeInv[j] > 0 ? placeInv[j] / placeSum : null;
+        maxShare = Math.max(maxShare, winShare || 0, placeShare || 0);
+        const hi = okLo(p) && Number.isFinite(Number(p.hi)) && Number(p.hi) > 0 ? Number(p.hi) : null;
+        return {
+          num: h && h.num, name: h && h.name,
+          winOdds: winInv[j] > 0 ? Number(odds[j]) : null, winShare,
+          placeLo: okLo(p) ? Number(p.lo) : null, placeHi: hi, placeShare,
+        };
+      });
+      return {
+        time: snap.time || "", slot: snap.slot || null, rows,
+        nPlace: placeInv.filter(v => v > 0).length, nHorses: horses.length, maxShare,
+      };
+    }
+  </script>
 
   <script id="wide-lib">
     // ワイドの行列を組む（#211）。DOM に触らない純粋な計算だけを置き、
@@ -489,12 +550,113 @@
       });
       table.append(thead, tbody);
 
+      // 複勝の節が壊れても単勝のヒートマップは残す（失敗は節を隠すだけ）
+      try {
+        renderPlace(race);
+      } catch (e) {
+        document.getElementById("place-section").hidden = true;
+      }
+
       // ワイドの節が壊れても単勝のヒートマップは残す（失敗は節を隠すだけ）
       try {
         renderWide(race);
       } catch (e) {
         document.getElementById("wide-section").hidden = true;
       }
+    }
+
+    // 単勝と複勝の支持を馬ごとに 2 本の横棒で並べる（#217）。
+    // 棒の長さは 2 本とも同じ物差し（両方の最大値で正規化）。
+    const WIN_COLOR = RAMP[9], PLACE_COLOR = RAMP[3];
+    function renderPlace(race) {
+      const pc = placeCompare(race);
+      if (!pc) return;
+      const LW = 150, BAR_MAX = 260, BH = 11, BG = 2, ROW = BH * 2 + BG + 8, PT = 6, VALW = 150;
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("width", LW + BAR_MAX + VALW);
+      svg.setAttribute("height", PT + pc.rows.length * ROW);
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "馬ごとの単勝の支持率と複勝の支持の比較");
+
+      const text = (x, y, str, opts = {}) => {
+        const t = document.createElementNS(svgNS, "text");
+        t.setAttribute("x", x);
+        t.setAttribute("y", y);
+        t.setAttribute("font-size", opts.size || "11");
+        t.setAttribute("text-anchor", opts.anchor || "start");
+        t.setAttribute("fill", opts.fill || "var(--text-secondary)");
+        t.textContent = str;
+        svg.appendChild(t);
+      };
+      const pct = v => v == null ? "—" : `${(v * 100).toFixed(1)}%`;
+      const scale = pc.maxShare || 1;
+      const tooltip = document.getElementById("tooltip");
+      pc.rows.forEach((r, j) => {
+        const y = PT + j * ROW;
+        text(LW - 8, y + BH + 4, `${r.num} ${r.name ?? ""}`,
+             { anchor: "end", size: "12", fill: "var(--text-primary)" });
+        const bars = [
+          { share: r.winShare, color: WIN_COLOR, dy: 0,
+            val: r.winOdds == null ? "オッズなし" : `${r.winOdds.toFixed(1)} 倍`, kind: "単勝の支持率" },
+          { share: r.placeShare, color: PLACE_COLOR, dy: BH + BG,
+            val: r.placeLo == null ? "オッズなし"
+              : `${r.placeLo.toFixed(1)}〜${r.placeHi == null ? "" : r.placeHi.toFixed(1)} 倍`,
+            kind: "複勝の支持" },
+        ];
+        for (const b of bars) {
+          const by = y + b.dy;
+          if (b.share == null) {
+            text(LW, by + BH - 1, "—", { size: "10" });
+            continue;
+          }
+          const rect = document.createElementNS(svgNS, "rect");
+          rect.setAttribute("x", LW);
+          rect.setAttribute("y", by);
+          rect.setAttribute("width", Math.max(1, BAR_MAX * b.share / scale));
+          rect.setAttribute("height", BH);
+          rect.setAttribute("rx", 2);
+          rect.setAttribute("fill", b.color);
+          rect.setAttribute("tabindex", "0");
+          svg.appendChild(rect);
+          text(LW + BAR_MAX * b.share / scale + 6, by + BH - 1, pct(b.share), { size: "10" });
+          const show = ev => {
+            rect.setAttribute("stroke", "var(--text-primary)");
+            rect.setAttribute("stroke-width", "1.5");
+            tooltip.replaceChildren();
+            const v = document.createElement("div");
+            v.className = "val";
+            v.textContent = b.val;
+            const l = document.createElement("div");
+            l.className = "lbl";
+            l.textContent = `${r.num} ${r.name ?? ""} / ${pc.time} / ${b.kind} ${pct(b.share)}`;
+            tooltip.append(v, l);
+            tooltip.style.opacity = "1";
+            const px = ev.clientX ?? rect.getBoundingClientRect().x;
+            const py = ev.clientY ?? rect.getBoundingClientRect().y;
+            tooltip.style.left = Math.min(px + 14, innerWidth - 240) + "px";
+            tooltip.style.top = (py + 14) + "px";
+          };
+          const hide = () => {
+            rect.removeAttribute("stroke");
+            tooltip.style.opacity = "0";
+          };
+          rect.addEventListener("pointermove", show);
+          rect.addEventListener("pointerleave", hide);
+          rect.addEventListener("focus", show);
+          rect.addEventListener("blur", hide);
+        }
+      });
+
+      document.getElementById("place-chart").appendChild(svg);
+      document.getElementById("place-key-win").style.background = WIN_COLOR;
+      document.getElementById("place-key-place").style.background = PLACE_COLOR;
+      const at = pc.time + (pc.slot ? `（${pc.slot}）` : "");
+      document.getElementById("place-sub").textContent =
+        `複勝が取れた最後の時点 ${at} の単勝と複勝を並べた。単勝の支持率 = 1/オッズ の正規化、` +
+        `複勝の支持 = 1/オッズ（範囲の下限）を複勝が取れた馬で正規化。複勝が取れた馬 ${pc.nPlace} / ${pc.nHorses} 頭。` +
+        `複勝は 3 着以内で当たるので単勝より平らに分かれるのが自然で、差そのものは歪みを意味しない。`;
+      document.getElementById("place-section").hidden = false;
     }
 
     // ワイドの行列を描く（#211）。縦横 = 馬番、上三角 = その 2 頭のワイド。
