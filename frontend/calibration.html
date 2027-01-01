@@ -119,6 +119,15 @@
       <table id="table" hidden></table>
     </section>
 
+    <section id="place-section" hidden style="margin-top:2.5rem">
+      <h2>3 着以内に来る割合（複勝の較正）</h2>
+      <p class="sub">上の図と同じ単勝の支持率帯ごとに、<strong>3 着以内に来た割合</strong>を並べる。
+        単勝の市場が付けた順位づけが、1 着だけでなく 3 着以内という広い結果にどう効いているかを見る。
+        予想勝率は 1 着の確率なので、3 着内率と直接は比べられない（差の列は置かない）。</p>
+      <table id="place-table"></table>
+      <p class="meta" id="place-note"></p>
+    </section>
+
     <section id="banei-section" hidden style="margin-top:2.5rem">
       <h2>ばんえい（帯広）の較正</h2>
       <p class="sub">帯広のばんえい競走は、そりを引いて 2 つの山を越える種目で、平地の競走と
@@ -611,6 +620,50 @@
       table.append(head, body);
     }
 
+    // 複勝の較正（#89 / #215）。place.total だけを使う。回収率は出さない
+    //（平地・ばんえいの較正の表と揃える・#173 は未決）。急変あり/なしも出さない
+    function placeBins(doc) {
+      const bins = ((doc && doc.place && doc.place.total) || [])
+        .filter(b => b.n > 0 && b.mean_support != null && b.place_rate != null);
+      return bins.length ? bins : null;
+    }
+
+    function buildPlace(doc) {
+      const bins = placeBins(doc);
+      if (!bins) return;
+      const table = document.getElementById("place-table");
+      const head = document.createElement("thead");
+      const hr = document.createElement("tr");
+      ["支持率帯", "頭数", "予想勝率", "3着内率"].forEach(h => {
+        const th = document.createElement("th"); th.textContent = h; hr.appendChild(th);
+      });
+      head.appendChild(hr);
+      const body = document.createElement("tbody");
+      for (const b of bins) {
+        const tr = document.createElement("tr");
+        const cells = [
+          [`${Math.round(b.lo*100)}–${Math.round(b.hi*100)}%` + (b.n < MIN_N ? " ※" : ""), ""],
+          [String(b.n), "num"],
+          [`${(b.mean_support*100).toFixed(1)}%`, "num"],
+          [`${(b.place_rate*100).toFixed(1)}%`, "num"],
+        ];
+        for (const [txt, cls] of cells) {
+          const td = document.createElement("td");
+          td.textContent = txt; if (cls) td.className = cls; tr.appendChild(td);
+        }
+        body.appendChild(tr);
+      }
+      table.append(head, body);
+      const p = doc.place;
+      const n = bins.reduce((a, x) => a + x.n, 0);
+      const since = p.since ? `${p.since.slice(0,4)}-${p.since.slice(4,6)}-${p.since.slice(6)} 以降・` : "";
+      document.getElementById("place-note").textContent =
+        `集計: ${since}${n} 頭（ばんえい除く・複勝オッズが取れた馬だけ）。`
+        + "横軸は単勝の支持率で、複勝の支持ではない。"
+        + (bins.some(x => x.n < MIN_N) ? `※ = 頭数 ${MIN_N} 未満で誤差が大きい帯。` : "");
+      document.getElementById("place-section").hidden = false;
+    }
+
     // ばんえいの較正（#109）。回収率は出さない（平地の較正の表と揃える・#173 は未決）
     function buildBanei(doc) {
       const bins = baneiBins(doc);
@@ -638,6 +691,7 @@
         if (doc.by_surge) buildSurge(doc.by_surge, doc.surge_threshold);
         buildAxes(doc);
         render(doc);
+        buildPlace(doc);
         buildBanei(doc);
         buildSlotInfo(doc.slot_info);
       } catch (e) {
