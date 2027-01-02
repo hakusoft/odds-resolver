@@ -119,6 +119,16 @@
       <table id="table" hidden></table>
     </section>
 
+    <section id="monthly-section" hidden style="margin-top:2.5rem">
+      <h2>較正は時期で変わるか（月ごと）</h2>
+      <p class="sub">上の表を月ごとに分けたもの。各セルは<strong>実際の勝率 − 大衆の予想勝率</strong>
+        （正なら大衆が過小評価）で、括弧内はその月・その帯の頭数。同じ向きのずれが毎月出ているのか、
+        ある月だけの偏りが全体を作っているのかを見る。月 × 帯は頭数が薄くなりやすいので、
+        数字の細かい上下より向きの揃い方を読む。</p>
+      <div style="overflow-x:auto"><table id="monthly-table"></table></div>
+      <p class="meta" id="monthly-note"></p>
+    </section>
+
     <section id="place-section" hidden style="margin-top:2.5rem">
       <h2>3 着以内に来る割合（複勝の較正）</h2>
       <p class="sub">上の図と同じ単勝の支持率帯ごとに、<strong>3 着以内に来た割合</strong>を並べる。
@@ -620,6 +630,88 @@
       table.append(head, body);
     }
 
+    // 月ごとの較正（#221）。by_date の日別の集計（n・支持率の和・勝ち数）を
+    // 月で足し上げてから率にする。archive._update_calibration が全期間の total を
+    // 組み立てるのと同じ足し方で、最後の「全期間」の行は上の表と一致する。
+    // 回収率は出さない（他の較正の表と揃える・#173 は未決）
+    function monthlyCalib(byDate) {
+      const months = new Map();
+      const add = (acc, bins) => {
+        bins.forEach((b, i) => {
+          if (!acc[i]) acc[i] = { n: 0, sum_support: 0, wins: 0 };
+          acc[i].n += b.n || 0;
+          acc[i].sum_support += b.sum_support || 0;
+          acc[i].wins += b.wins || 0;
+        });
+      };
+      const all = { days: 0, races: 0, bins: [] };
+      for (const d of Object.keys(byDate || {}).sort()) {
+        const e = byDate[d] || {};
+        // 古い形式は sets を持たず bins だけ（archive と同じ扱い）
+        const bins = (e.sets && e.sets.total) || e.bins || [];
+        const ym = d.slice(0, 6);
+        if (!months.has(ym)) months.set(ym, { days: 0, races: 0, bins: [] });
+        for (const m of [months.get(ym), all]) {
+          m.days += 1;
+          m.races += e.races || 0;
+          add(m.bins, bins);
+        }
+      }
+      return { months, all };
+    }
+
+    function buildMonthly(doc) {
+      const { months, all } = monthlyCalib(doc.by_date);
+      if (!all.bins.some(b => b.n > 0)) return;
+      const edges = doc.bin_edges
+        || [0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 1.0];
+      const nb = all.bins.length;
+      const table = document.getElementById("monthly-table");
+      // 帯の列が多いので折り返さず、狭い画面では横に送る（外側の div が overflow-x:auto）
+      table.style.whiteSpace = "nowrap";
+      const head = document.createElement("thead");
+      const hr = document.createElement("tr");
+      const heads = ["月", "日数", "レース"];
+      for (let i = 0; i < nb; i++) {
+        heads.push(`${Math.round(edges[i]*100)}–${Math.round(Math.min(edges[i+1], 1)*100)}%`);
+      }
+      heads.forEach(h => {
+        const th = document.createElement("th"); th.textContent = h; hr.appendChild(th);
+      });
+      head.appendChild(hr);
+      const body = document.createElement("tbody");
+      let thin = false;
+      const rows = [...months.entries()].map(([ym, m]) => [`${ym.slice(0,4)}-${ym.slice(4)}`, m]);
+      rows.push(["全期間", all]);
+      for (const [label, m] of rows) {
+        const tr = document.createElement("tr");
+        const cells = [[label, ""], [String(m.days), "num"], [String(m.races), "num"]];
+        for (let i = 0; i < nb; i++) {
+          const b = m.bins[i];
+          if (!b || !b.n) { cells.push(["—", "num"]); continue; }
+          const diff = b.wins / b.n - b.sum_support / b.n;
+          const mark = b.n < MIN_N ? " ※" : "";
+          if (mark) thin = true;
+          cells.push([`${diff>=0?"+":""}${(diff*100).toFixed(1)}pt (${b.n})${mark}`,
+                      "num " + (diff >= 0 ? "pos" : "neg")]);
+        }
+        for (const [txt, cls] of cells) {
+          const td = document.createElement("td");
+          td.textContent = txt; if (cls) td.className = cls;
+          // 薄いセルは淡く。数字を過信させない
+          if (txt.endsWith("※")) td.style.opacity = "0.5";
+          tr.appendChild(td);
+        }
+        if (label === "全期間") tr.style.fontWeight = "600";
+        body.appendChild(tr);
+      }
+      table.append(head, body);
+      document.getElementById("monthly-note").textContent =
+        "ばんえい除く。月初・月末の途中の月は日数が少ない。"
+        + (thin ? `※ = 頭数 ${MIN_N} 未満で誤差が大きいセル。` : "");
+      document.getElementById("monthly-section").hidden = false;
+    }
+
     // 複勝の較正（#89 / #215）。place.total だけを使う。回収率は出さない
     //（平地・ばんえいの較正の表と揃える・#173 は未決）。急変あり/なしも出さない
     function placeBins(doc) {
@@ -691,6 +783,7 @@
         if (doc.by_surge) buildSurge(doc.by_surge, doc.surge_threshold);
         buildAxes(doc);
         render(doc);
+        buildMonthly(doc);
         buildPlace(doc);
         buildBanei(doc);
         buildSlotInfo(doc.slot_info);
