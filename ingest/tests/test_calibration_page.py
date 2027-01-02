@@ -45,7 +45,7 @@ class El {
 }
 const byId = {};
 const HIDDEN_AT_START = new Set(["axes-section", "slot-section", "banei-section",
-                                 "place-section",
+                                 "place-section", "monthly-section",
                                  "legend", "table"]);
 globalThis.document = {
   documentElement: { dataset: {} },
@@ -79,6 +79,9 @@ setTimeout(() => {
     place_rows: rows("place-table"),
     place_note: document.getElementById("place-note").textContent,
     chart_circles: circles("chart"),
+    monthly_hidden: document.getElementById("monthly-section").hidden,
+    monthly_rows: rows("monthly-table"),
+    monthly_note: document.getElementById("monthly-note").textContent,
   }));
 }, 50);
 """
@@ -246,3 +249,101 @@ def test_flat_table_not_mixed_with_place():
     body = out["table_rows"][1:]
     assert [r[1] for r in body] == ["800", "190", "380", "610", "1350", "2230", "1120"]
     assert body[0][3] == "2.0%"
+
+
+# --- 月ごとの較正（#221） ---
+
+def _raw(rows):
+    """by_date の日別の集計（archive の _empty_bins と同じ形）を作る。
+
+    rows は帯ごとの (n, sum_support, wins)。payback は回収率が漏れないかを
+    見るため、目立つ値を入れておく。
+    """
+    return [{"n": n, "sum_support": s, "wins": w, "payback": 12.345}
+            for n, s, w in rows]
+
+
+ZERO7 = [(0, 0.0, 0)] * 7
+
+
+def _by_date():
+    # 2026-12 に 2 日、2027-01 に 1 日。帯 0 と帯 5 だけに頭数を入れる
+    d1 = _raw([(100, 2.5, 3)] + ZERO7[1:5] + [(50, 20.0, 21)] + ZERO7[6:])
+    d2 = _raw([(60, 1.5, 0)] + ZERO7[1:5] + [(40, 16.0, 15)] + ZERO7[6:])
+    d3 = _raw([(10, 0.3, 1)] + ZERO7[1:5] + [(30, 12.0, 12)] + ZERO7[6:])
+    return {
+        "20261230": {"races": 30, "banei_races": 0, "sets": {"total": d1}},
+        "20261231": {"races": 25, "banei_races": 0, "sets": {"total": d2}},
+        "20270101": {"races": 12, "banei_races": 0, "sets": {"total": d3}},
+    }
+
+
+def test_monthly_section_groups_days_by_month():
+    out = _run(_doc(by_date=_by_date()))
+    assert out["monthly_hidden"] is False
+    head, *rows = out["monthly_rows"]
+    assert head[:3] == ["月", "日数", "レース"]
+    assert head[3] == "0–5%" and head[-1] == "50–100%"
+    assert [r[0] for r in rows] == ["2026-12", "2027-01", "全期間"]
+    dec, jan, _ = rows
+    assert dec[1:3] == ["2", "55"]
+    # 帯 0: 勝ち 3/160 − 支持率 4.0/160 = -0.625pt
+    assert dec[3] == "-0.6pt (160)"
+    # 帯 5: 36/90 − 36/90 = 0
+    assert dec[8] == "+0.0pt (90)"
+    # 頭数の無い帯は —
+    assert dec[4] == "—"
+    assert jan[1:3] == ["1", "12"]
+    # 帯 0 は n=10 < 20 なので ※
+    assert jan[3] == "+7.0pt (10) ※"
+
+
+def test_monthly_total_row_matches_sum_of_days():
+    out = _run(_doc(by_date=_by_date()))
+    total = out["monthly_rows"][-1]
+    assert total[0] == "全期間"
+    assert total[1:3] == ["3", "67"]
+    # 帯 0: 4/170 − 4.3/170 = -0.176pt
+    assert total[3] == "-0.2pt (170)"
+    # 帯 5: 48/120 − 48/120
+    assert total[8] == "+0.0pt (120)"
+
+
+def test_monthly_thin_cells_are_noted():
+    out = _run(_doc(by_date=_by_date()))
+    assert "※" in out["monthly_note"]
+    assert "20" in out["monthly_note"]
+
+
+def test_monthly_section_has_no_payback():
+    out = _run(_doc(by_date=_by_date()))
+    text = json.dumps(out["monthly_rows"], ensure_ascii=False)
+    assert "回収" not in text
+    assert "12.3" not in text and "1234" not in text
+
+
+@pytest.mark.parametrize("by_date", [None, {}, {"20270101": {"races": 0, "sets": {"total": _raw(ZERO7)}}}])
+def test_monthly_section_hidden_without_data(by_date):
+    doc = _doc() if by_date is None else _doc(by_date=by_date)
+    out = _run(doc)
+    assert out["monthly_hidden"] is True
+    assert out["monthly_rows"] == []
+
+
+def test_monthly_counts_old_format_days():
+    by_date = _by_date()
+    # sets を持たない古い形式の日（bins だけ）も同じに数える
+    by_date["20261229"] = {"races": 5,
+                           "bins": _raw([(40, 1.0, 2)] + ZERO7[1:])}
+    out = _run(_doc(by_date=by_date))
+    dec = out["monthly_rows"][1]
+    assert dec[0] == "2026-12"
+    assert dec[1:3] == ["3", "60"]
+    # 帯 0: 5/200 − 5.0/200 = 0
+    assert dec[3] == "+0.0pt (200)"
+
+
+def test_flat_table_not_mixed_with_monthly():
+    plain = _run(_doc())["table_rows"]
+    with_monthly = _run(_doc(by_date=_by_date()))["table_rows"]
+    assert plain == with_monthly
