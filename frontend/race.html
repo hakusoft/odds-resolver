@@ -132,6 +132,7 @@
     .legend-bar { width: 140px; height: 10px; border-radius: 5px; }
 
     #wide-section { margin-top: 2rem; }
+    #umatan-section { margin-top: 2rem; }
     #place-section { margin-top: 2rem; }
     .place-key { display: inline-block; width: 12px; height: 10px; border-radius: 2px;
                  vertical-align: middle; margin: 0 0.25rem 0 0.6rem; }
@@ -198,6 +199,12 @@
       <p class="chart-title">ワイドの支持（締切 10 分前以内の 1 回）</p>
       <p class="chart-sub" id="wide-sub"></p>
       <div class="chart-scroll"><div id="wide-chart"></div></div>
+    </section>
+
+    <section id="umatan-section" hidden>
+      <p class="chart-title">馬単の支持（締切 10 分前以内の 1 回）</p>
+      <p class="chart-sub" id="umatan-sub"></p>
+      <div class="chart-scroll"><div id="umatan-chart"></div></div>
     </section>
 
     <details>
@@ -304,6 +311,53 @@
       }
       const n = Object.keys(cells).length;
       return { nums, cells, n, expected: nums.length * (nums.length - 1) / 2, maxShare };
+    }
+  </script>
+
+  <script id="umatan-lib">
+    // 馬単の行列を組む（#223）。DOM に触らない純粋な計算だけを置き、
+    // ingest/tests/test_race_umatan.py が node でこのブロックだけを動かす。
+    //
+    // 入力は races/{id}.json の exotic.umatan（{"1着-2着": オッズ}）。fetch が締切
+    // 10 分前以内に 1 回だけ取っている（#56）。馬単は順序つきなので、ワイドと違い
+    // キーの向きを並べ替えない（"1-2" と "2-1" は別の組）。
+    // 支持の割合 = 1/オッズ を取れた全組で正規化したもの（ワイドと同じ考え方）。
+    // 取れていない組は分母に入らない。
+    function umatanMatrix(race) {
+      const table = race && race.exotic && race.exotic.umatan;
+      if (!table || typeof table !== "object") return null;
+      const listed = (race.horses || []).map(h => h && h.num)
+        .filter(n => Number.isInteger(n) && n > 0);
+      const known = new Set(listed);
+      const pairs = [];
+      const seen = new Set();
+      for (const [k, v] of Object.entries(table)) {
+        const m = /^(\d+)-(\d+)$/.exec(k);
+        const odds = Number(v);
+        if (!m || !(odds > 0) || !Number.isFinite(odds)) continue;
+        const a = Number(m[1]), b = Number(m[2]);
+        if (a === b) continue;
+        // 出走表に無い馬番の組は描く場所が無いので落とす
+        if (known.size && (!known.has(a) || !known.has(b))) continue;
+        // 同じキーが 2 度来ることは JSON では無いが、"01-2" のような表記揺れに備える
+        if (seen.has(`${a}-${b}`)) continue;
+        seen.add(`${a}-${b}`);
+        pairs.push([a, b, odds]);
+      }
+      if (!pairs.length) return null;
+      const nums = known.size
+        ? [...known].sort((x, y) => x - y)
+        : [...new Set(pairs.flatMap(p => [p[0], p[1]]))].sort((x, y) => x - y);
+      const total = pairs.reduce((s, p) => s + 1 / p[2], 0);
+      const cells = {};
+      let maxShare = 0;
+      for (const [a, b, odds] of pairs) {
+        const share = (1 / odds) / total;
+        cells[`${a}-${b}`] = { odds, share };
+        if (share > maxShare) maxShare = share;
+      }
+      const n = Object.keys(cells).length;
+      return { nums, cells, n, expected: nums.length * (nums.length - 1), maxShare };
     }
   </script>
 
@@ -563,6 +617,13 @@
       } catch (e) {
         document.getElementById("wide-section").hidden = true;
       }
+
+      // 馬単の節が壊れても単勝のヒートマップは残す（失敗は節を隠すだけ）
+      try {
+        renderUmatan(race);
+      } catch (e) {
+        document.getElementById("umatan-section").hidden = true;
+      }
     }
 
     // 単勝と複勝の支持を馬ごとに 2 本の横棒で並べる（#217）。
@@ -759,6 +820,108 @@
         `（1/オッズ を取れた全組で正規化）が高い。取れた組 ${wm.n} / ${wm.expected}` +
         `（${wm.nums.length} 頭）。点線のマスはオッズが無い組。`;
       document.getElementById("wide-section").hidden = false;
+    }
+
+    // 馬単の行列を描く（#223）。行 = 1 着・列 = 2 着、対角は描かない。
+    // ワイドと同じ青の濃淡で、色 = 支持の割合（最大で正規化）。
+    function renderUmatan(race) {
+      const um = umatanMatrix(race);
+      if (!um) return;
+      const UC = 36, UG = 2, UL = 34, UT = 24;
+      const k = um.nums.length;
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("width", UL + k * (UC + UG));
+      svg.setAttribute("height", UT + k * (UC + UG));
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "1 着と 2 着の組ごとの馬単の支持の行列");
+
+      const label = (x, y, text, anchor) => {
+        const t = document.createElementNS(svgNS, "text");
+        t.setAttribute("x", x);
+        t.setAttribute("y", y);
+        t.setAttribute("text-anchor", anchor);
+        t.setAttribute("font-size", "11");
+        t.setAttribute("fill", "var(--text-secondary)");
+        t.textContent = text;
+        svg.appendChild(t);
+      };
+      um.nums.forEach((num, i) => {
+        label(UL + i * (UC + UG) + UC / 2, UT - 8, String(num), "middle");
+        label(UL - 8, UT + i * (UC + UG) + UC / 2 + 4, String(num), "end");
+      });
+
+      const tooltip = document.getElementById("tooltip");
+      const nameOf = new Map((race.horses || []).map(h => [h.num, h.name]));
+      for (let i = 0; i < k; i++) {
+        for (let j = 0; j < k; j++) {
+          if (i === j) continue;
+          const a = um.nums[i], b = um.nums[j];
+          const cell = um.cells[`${a}-${b}`];
+          const x = UL + j * (UC + UG), y = UT + i * (UC + UG);
+          const rect = document.createElementNS(svgNS, "rect");
+          rect.setAttribute("x", x);
+          rect.setAttribute("y", y);
+          rect.setAttribute("width", UC);
+          rect.setAttribute("height", UC);
+          rect.setAttribute("rx", 3);
+          if (!cell) {
+            // オッズが無い組（未発売・取消・取りこぼし）。色を付けず枠だけ
+            rect.setAttribute("fill", "none");
+            rect.setAttribute("stroke", "var(--border)");
+            rect.setAttribute("stroke-dasharray", "3 2");
+            svg.appendChild(rect);
+            continue;
+          }
+          const t = cell.share / (um.maxShare || 1);
+          rect.setAttribute("fill", rampColor(t));
+          rect.setAttribute("tabindex", "0");
+          svg.appendChild(rect);
+          const tx = document.createElementNS(svgNS, "text");
+          tx.setAttribute("x", x + UC / 2);
+          tx.setAttribute("y", y + UC / 2 + 3.5);
+          tx.setAttribute("text-anchor", "middle");
+          tx.setAttribute("font-size", "10");
+          tx.setAttribute("pointer-events", "none");
+          tx.setAttribute("fill", isDark(t) ? "#ffffff" : "#0b0c0f");
+          tx.textContent = cell.odds >= 100 ? cell.odds.toFixed(0) : cell.odds.toFixed(1);
+          svg.appendChild(tx);
+
+          const show = ev => {
+            rect.setAttribute("stroke", isDark(t) ? "#ffffff" : "#0b0b0b");
+            rect.setAttribute("stroke-width", "1.5");
+            tooltip.replaceChildren();
+            const v = document.createElement("div");
+            v.className = "val";
+            v.textContent = `${cell.odds.toFixed(1)} 倍`;
+            const l = document.createElement("div");
+            l.className = "lbl";
+            l.textContent = `1 着 ${a} ${nameOf.get(a) ?? ""} → 2 着 ${b} ${nameOf.get(b) ?? ""}` +
+              ` / 支持の割合 ${(cell.share * 100).toFixed(1)}%`;
+            tooltip.append(v, l);
+            tooltip.style.opacity = "1";
+            const px = ev.clientX ?? rect.getBoundingClientRect().x;
+            const py = ev.clientY ?? rect.getBoundingClientRect().y;
+            tooltip.style.left = Math.min(px + 14, innerWidth - 240) + "px";
+            tooltip.style.top = (py + 14) + "px";
+          };
+          const hide = () => {
+            rect.removeAttribute("stroke");
+            tooltip.style.opacity = "0";
+          };
+          rect.addEventListener("pointermove", show);
+          rect.addEventListener("pointerleave", hide);
+          rect.addEventListener("focus", show);
+          rect.addEventListener("blur", hide);
+        }
+      }
+
+      document.getElementById("umatan-chart").appendChild(svg);
+      document.getElementById("umatan-sub").textContent =
+        `行=1 着・列=2 着の馬番。マスの数字は馬単のオッズ、色が濃いほど支持の割合` +
+        `（1/オッズ を取れた全組で正規化）が高い。順序つきなので「A→B」と「B→A」は別のマス。` +
+        `取れた組 ${um.n} / ${um.expected}（${um.nums.length} 頭）。点線のマスはオッズが無い組。`;
+      document.getElementById("umatan-section").hidden = false;
     }
 
     main().catch(e => {
